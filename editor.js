@@ -24,26 +24,109 @@
     if (turbo) {
       for (const [key,title,value,max] of [["boost","Early attention boost",0.5,3],["body","Body denoise",0.3,1],["face","Face denoise",0.4,1],["scale","Detail LoRA multiplier",0.7,2],["preview","Output mask overlay",0,0]]) {
         const row = document.createElement("div");
-        row.innerHTML = '<label><input type="checkbox"> '+title+'</label> <output></output><input type="range" min="0.05" step="0.05" style="width:100%">';
-        const [check, slider] = row.querySelectorAll("input");
-        slider.max=max;
-        if(key==="scale") check.hidden=true;
-        check.onchange=slider.oninput=()=>{
-          state[key]=max ? (check.checked || key==="scale" ? Number(slider.value) : 0) : check.checked;
-          save(); refresh();
-        };
+        const toggle = key !== "scale";
+        const header = document.createElement(toggle ? "button" : "div");
+        header.style.cssText="display:flex;align-items:center;gap:8px;width:100%;padding:7px 4px;text-align:left;color:inherit;background:transparent;border:0";
+        const status = document.createElement("span");
+        const label = document.createElement("span");
+        label.textContent=title;
+        label.style.flex="1";
+        const output = document.createElement("output");
+        output.style.fontVariantNumeric="tabular-nums";
+        if(toggle){
+          header.type="button";
+          header.setAttribute("role","switch");
+          header.setAttribute("aria-label",title);
+          header.style.cursor="pointer";
+          status.setAttribute("aria-hidden","true");
+          header.onclick=()=>{
+            const active=!state[key];
+            state[key]=max ? (active ? Number(slider.value) : 0) : active;
+            refresh(); save();
+          };
+        }
+        header.append(label,output);
+        if(toggle) header.append(status);
+        row.append(header);
+        const slider = document.createElement("input");
+        if(max){
+          Object.assign(slider,{type:"range",min:"0.05",step:"0.05",max:String(max)});
+          slider.setAttribute("aria-label",title+" value");
+          slider.style.width="100%";
+          slider.oninput=()=>{state[key]=Number(slider.value);refresh();save()};
+        }
         function refresh(){
           const v=state[key] ?? (key==="scale"?value:0);
-          check.checked=!!v;
-          slider.value=v||value;
-          slider.hidden=!max || !v;
-          row.querySelector("output").textContent=max && v ? Number(v).toFixed(2) : "";
+          if(toggle){
+            header.setAttribute("aria-checked",String(!!v));
+            status.textContent=v?"✓ ON":"OFF";
+            status.style.cssText="min-width:54px;padding:3px 6px;text-align:center;border-radius:14px;font-size:12px;font-weight:700;border:1px solid "+(v?"#0965bb;background:#0965bb;color:white":"#8996a6;background:transparent;color:inherit");
+          }
+          if(max){
+            if(v || !slider.dataset.ready) slider.value=v||value;
+            slider.dataset.ready="1";
+            if(v && !slider.parentNode) row.append(slider);
+            if(!v) slider.remove();
+            output.textContent=v ? Number(v).toFixed(2) : "";
+          }
         }
         sync.push(refresh);
         panel.append(row);
       }
     }
-    for(const el of panel.querySelectorAll("button,select")) el.style.cssText="padding:6px;border:1px solid var(--border-color-primary);border-radius:6px;background:var(--background-fill-secondary);color:inherit";
+    function group(title, hint) {
+      const section=document.createElement("details");
+      section.style.cssText="border-top:1px solid var(--border-color-primary);padding:8px 0";
+      const summary=document.createElement("summary");
+      summary.textContent=title;
+      summary.style.cssText="cursor:pointer;font-weight:600";
+      const help=document.createElement("p");
+      help.textContent=hint;
+      help.style.cssText="font-size:12px;margin:6px 0";
+      section.append(summary,help);
+      panel.append(section);
+      return (key,name,initial,choices,min,step)=>{
+        const row=document.createElement("label");
+        row.style.cssText="display:flex;align-items:center;justify-content:space-between;gap:6px;margin:6px 0";
+        const el=document.createElement(choices instanceof Array?"select":"input");
+        if(choices instanceof Array){
+          for(const [v,label] of choices) el.add(new Option(label,v));
+        } else {
+          Object.assign(el,{type:"number",max:choices,min,step});
+          el.style.cssText="width:84px;border:1px solid var(--border-color-primary);border-radius:5px;padding:5px;background:var(--background-fill-secondary);color:inherit";
+        }
+        el.onchange=()=>{
+          if(!el.checkValidity()||el.value===""){el.value=state[key]??initial;return}
+          state[key]=typeof initial==="number"?Number(el.value):el.value;
+          save();
+        };
+        sync.push(()=>{el.value=state[key]??initial});
+        row.append(name,el);
+        section.append(row);
+      };
+    }
+    const onOff=[[0,"Off"],[1,"On"]];
+    const spatial=group("Region boundaries","Extension applies to custom boxes. Shift and strength apply to Adaptive Safe and Face Protected presets. 0.04 = 4% of image width.");
+    spatial("skirt","Voronoi extension",0,.5,0,.01);
+    spatial("smooth","Edge softness",.065,.2,0,.005);
+    if(turbo){
+      spatial("adapt","Adaptive strength",.5,1,0,.05);
+      spatial("shift","Maximum shift",.04,.17,0,.01);
+      spatial("framing","Box framing hints",0,onOff);
+      const face=group("Face assignment","Use Output mask overlay to check face numbers from left to right. Multipliers stack with Detail LoRA multiplier.");
+      face("detector","Detector","auto",[["auto","OpenCV"],["yolo","YOLOv8 → OpenCV"]]);
+      face("firstConfidence","Face Protected · first confidence",.65,1,.05,.01);
+      face("retryConfidence","Face Protected · retry confidence",.75,1,.05,.01);
+      for(const side of ["left","right"]){
+        const label=side==="left"?"Left":"Right";
+        face(side+"Face",label+" face","auto",[["auto","Auto"],["first","Face 1"],["second","Face 2"],["skip","Skip"]]);
+        face(side+"Scale",label+" face multiplier",1,2,0,.05);
+      }
+      const extra=group("Body & diagnostics","Silhouettes use local YOLO segmentation or GrabCut. Debug saves unmasked originals, crops and differences locally in krea_regions_debug.");
+      extra("silhouette","Person silhouettes",0,onOff);
+      extra("debug","Save debug files",0,onOff);
+    }
+    for(const el of panel.querySelectorAll(".boxes button,select")) el.style.cssText="padding:6px;border:1px solid var(--border-color-primary);border-radius:6px;background:var(--background-fill-secondary);color:inherit";
     function draw(){
       panel.querySelector(".boxes").hidden=state.layout!=="boxes";
       if(state.layout!=="boxes")return;

@@ -9,7 +9,10 @@ def options(raw):
     data = json.loads(raw) if raw.strip().startswith("{") else {"layout": raw}
     if data.get("layout") not in ("hug","split","left40","left60","boxes"):
         raise ValueError("Choose a Krea region layout.")
-    for key, default, limit in (("boost",0,3),("face",0,1),("body",0,1),("scale",.7,2)):
+    for key, default, limit in (("boost",0,3),("face",0,1),("body",0,1),("scale",.7,2),
+                                ("shift",.04,.17),("adapt",.5,1),("smooth",.065,.2),("skirt",0,.5),
+                                ("leftScale",1,2),("rightScale",1,2),
+                                ("firstConfidence",.65,1),("retryConfidence",.75,1)):
         data[key] = float(data.get(key,default))
         if not 0 <= data[key] <= limit:
             raise ValueError("Invalid regional " + key)
@@ -30,58 +33,249 @@ def box_masks(h,w,opts,device):
     distances = [torch.minimum(torch.minimum(x-l,r-x),torch.minimum(y-t,b-y))
                  for l,t,r,b in opts["boxes"]]
     winner = opts.get("priority",0)
+    if opts["skirt"]:
+        # Euclidean distance to the closest rectangle, measured in image pixels.
+        gaps, weights = [], []
+        for l,t,r,b in opts["boxes"]:
+            dx = torch.maximum(l-x,x-r)
+            dy = torch.maximum(t-y,y-b)
+            gap = torch.hypot(dx.clamp_min(0)*w,dy.clamp_min(0)*h)
+            short = min((r-l)*w,(b-t)*h)
+            border = short*opts["skirt"]
+            inside = torch.minimum(-dx*w,-dy*h).clamp_min(0)
+            gaps.append(gap)
+            weights.append(((inside+border-gap)/max(.01,border+min(short*.3,opts["smooth"]*min(w,h)))).clamp(0,1))
+        owner = gaps[0] <= gaps[1] if winner==0 else gaps[0] < gaps[1]
+        return [(value*valid).reshape(-1,1).bfloat16() for value,valid in zip(weights,(owner,~owner))]
     distances[1-winner] = torch.minimum(distances[1-winner],-distances[winner])
     return [(d/.04).clamp(0,1).reshape(-1,1).bfloat16() for d in distances]
 
 
-def faces(image, masks):
+def duplicate(a,b):
+    x,y,w,h=a[:4]
+    l,t,u,v=b[:4]
+    overlap=max(0,min(x+w,l+u)-max(x,l))*max(0,min(y+h,t+v)-max(y,t))
+    return overlap > .6*min(w*h,u*v)
+
+
+def faces(image, masks, opts, report, threshold=None):
     import cv2
     import numpy as np
     weights = Path(__file__).with_name("face_detection_yunet_2023mar.onnx")
-    if weights.is_file() and hasattr(cv2, "FaceDetectorYN_create"):
-        detector = cv2.FaceDetectorYN_create(str(weights), "", image.size, 0.85)
+    found = None
+    confidence = None
+    if opts.get("detector")=="yolo":
+        try:
+            path = Path(__file__).with_name("face_yolov8m.pt")
+            if not path.is_file():
+                raise FileNotFoundError(path.name)
+            from ultralytics import YOLO
+            result = YOLO(str(path)).predict(image,device="cpu",verbose=False,conf=.55 if threshold is None else threshold)[0]
+            found = result.boxes.xyxy.cpu().numpy().round().astype(int)
+            found[:,2:] -= found[:,:2]
+            confidence = result.boxes.conf.cpu().tolist()
+            report["detector"]="YOLOv8"
+        except Exception as exc:
+            report["fallback"]=type(exc).__name__
+            print(f"[Krea Regions] YOLO unavailable ({exc}), using OpenCV.")
+    if found is not None:
+        pass
+    elif weights.is_file() and hasattr(cv2, "FaceDetectorYN_create"):
+        report["detector"]="YuNet"
+        detector = cv2.FaceDetectorYN_create(str(weights), "", image.size, .85 if threshold is None else threshold)
         _, detections = detector.detect(cv2.cvtColor(np.asarray(image),cv2.COLOR_RGB2BGR))
         found = [] if detections is None else detections[:, :4].round().astype(int)
+        confidence = [] if detections is None else detections[:,-1].tolist()
     elif hasattr(cv2, "CascadeClassifier"):
+        report["detector"]="Haar"
         detector = cv2.CascadeClassifier(cv2.data.haarcascades+"haarcascade_frontalface_default.xml")
         if detector.empty():
             raise RuntimeError("OpenCV frontal face cascade is missing.")
         found = detector.detectMultiScale(np.asarray(image.convert("L")),1.1,6,minSize=(40,40))
     else:
         raise RuntimeError("This OpenCV build needs face_detection_yunet_2023mar.onnx beside plugin.py.")
-    matches = [[],[]]
-    for x,y,w,h in found:
+    candidates = []
+    intermediate = threshold is not None
+    report["threshold"] = (None if report["detector"]=="Haar" else threshold if intermediate
+                           else .55 if report["detector"]=="YOLOv8" else .85)
+    if intermediate:
+        report["raw_confidence"] = confidence
+        report["rejected"] = []
+    anchors = []
+    for m in masks:
+        ys,xs = np.nonzero(m[::8,::8]>.1)
+        anchors.append((xs.mean()*8,ys.mean()*8) if len(xs) else None)
+    for idx,(x,y,w,h) in enumerate(found):
         x,y,r,b = max(0,x),max(0,y),min(image.width,x+w),min(image.height,y+h)
         w,h = r-x,b-y
-        if min(w,h)<40:
+        if intermediate and (min(w,h)<32 or w*h>.45*image.width*image.height or not .48*h<=w<=1.55*h):
+            report["rejected"].append({"index":idx,"reason":"size or aspect"})
             continue
-        scores = [float(m[y:y+h,x:x+w].mean() + m[y+h//2,x+w//2]) for m in masks]
-        if max(scores) >= .35 and abs(scores[0]-scores[1]) > .25:
-            matches[int(scores[1]>scores[0])].append((int(x),int(y),int(w),int(h)))
-    return [items[0] if len(items)==1 else None for items in matches]
+        if not intermediate and min(w,h)<40:
+            continue
+        scores = []
+        for m,anchor in zip(masks,anchors):
+            dist = math.hypot((x+w/2-anchor[0])/image.width,(y+h/2-anchor[1])/image.height) if anchor else 2
+            scores.append(float(.65*m[y:y+h,x:x+w].mean()+.35*m[y+h//2,x+w//2]+.2*max(0,1-dist)))
+        if intermediate and max(scores)<.35:
+            report["rejected"].append({"index":idx,"reason":"weak region match"})
+            continue
+        candidates.append((int(x),int(y),int(w),int(h),scores,confidence[idx] if confidence else None))
+    if intermediate:
+        kept=[]
+        for candidate in sorted(candidates,key=lambda c:c[5] or 0,reverse=True):
+            if any(duplicate(candidate,other) for other in kept):
+                report["rejected"].append({"confidence":candidate[5],"reason":"duplicate"})
+            else:
+                kept.append(candidate)
+        candidates=kept
+    candidates.sort(key=lambda c:c[0]+c[2]/2)
+    report["detections"]=candidates
+    result=[None,None]
+    for side in range(2):
+        choice=opts.get(("leftFace","rightFace")[side],"auto")
+        if choice=="skip":
+            continue
+        if choice in ("first","second"):
+            index=int(choice=="second")
+            if index<len(candidates) and (not intermediate or candidates[index][4][side]>.28):
+                result[side]=candidates[index][:4]
+            continue
+        eligible=[c for c in candidates if c[4][side]>.28 and c[4][side]-c[4][1-side]>.10]
+        if len(eligible)==1:
+            result[side]=eligible[0][:4]
+    if result[0] and result[0]==result[1]:
+        result=[None,None]
+        report["conflict"]=True
+    report["assigned"]=result
+    return result
+
+
+def face_masks(boxes,w,h):
+    import numpy as np
+    y,x=np.ogrid[:h,:w]
+    distances=[((x-l-a/2)/(.61*a))**2+((y-t-b/2)/(.61*b))**2
+               if box else np.full((h,w),2,dtype=np.float32)
+               for box in boxes for l,t,a,b in [box or (0,0,1,1)]]
+    return [np.where(d<distances[1-i],np.clip((1-d)*3,0,1),0).astype("float32")
+            for i,d in enumerate(distances)]
+
+
+def silhouettes(image,masks,report):
+    import numpy as np
+    from PIL import Image, ImageFilter
+    path=Path(__file__).with_name("yolov8n-seg.pt")
+    if not path.is_file():
+        import cv2
+        report["segmentation"]="GrabCut"
+        small=image.copy()
+        small.thumbnail((512,512))
+        pixels=np.array(small)
+        result=[]
+        for mask in masks:
+            prior=np.asarray(Image.fromarray(mask).resize(small.size))
+            labels=np.where(prior>.08,cv2.GC_PR_FGD,cv2.GC_BGD).astype(np.uint8)
+            labels[[0,-1],:]=labels[:,[0,-1]]=cv2.GC_BGD
+            if np.any(labels):
+                cv2.grabCut(pixels,labels,None,np.zeros((1,65)),np.zeros((1,65)),3,cv2.GC_INIT_WITH_MASK)
+            matte=Image.fromarray((labels%2)*255).resize(image.size).filter(ImageFilter.GaussianBlur(4))
+            result.append(mask*np.asarray(matte)/255)
+        return result
+    report["segmentation"]="YOLOv8"
+    from ultralytics import YOLO
+    prediction=YOLO(str(path)).predict(image,classes=[0],device="cpu",verbose=False,retina_masks=True)[0]
+    selected=[[],[]]
+    if prediction.masks is not None:
+        for person in prediction.masks.data.cpu().numpy():
+            scores=[float((person*m).sum()/max(1,person.sum())) for m in masks]
+            if max(scores)>.12 and abs(scores[0]-scores[1])>.04:
+                selected[int(scores[1]>scores[0])].append(person)
+    report["silhouettes"]=[len(items) for items in selected]
+    return [m*np.asarray(Image.fromarray((items[0]*255).astype("uint8")).filter(ImageFilter.GaussianBlur(4)))/255
+            if len(items)==1 else np.zeros_like(m) for m,items in zip(masks,selected)]
+
+
+def crop_budget(status):
+    import gc
+    import psutil
+    free = psutil.virtual_memory().available / 2**30
+    if free < 1.5:
+        status("Low RAM. Collecting unused objects and checking again.")
+        gc.collect()
+        free = psutil.virtual_memory().available / 2**30
+    return (768 if free >= 1.5 else 512 if free >= 1 else 384 if free >= .75 else 0), free
 
 
 def detail(result, model, generate, p, parts, route, layers, modules, names):
     opts = route.opts
-    if not (opts["face"] or opts["body"] or opts.get("preview")):
+    report = route.report
+    def status(message):
+        print("[Krea Regions]",message,flush=True)
+        notify = p.get("set_progress_status")
+        if callable(notify):
+            notify("Krea Regions · "+message)
+    report["detail"] = passes = {}
+    for kind in ("body","face"):
+        for i,side in enumerate(("left","right")):
+            passes[kind+"_"+side] = "disabled" if not opts[kind] else (
+                "inactive adapter" if names[i] in (None,"Off","") else "not run")
+    if not (opts["face"] or opts["body"] or opts.get("preview") or opts.get("debug")):
         return result
     import numpy as np
+    import time
     import torch
     import torch.nn.functional as F
-    from PIL import Image, ImageDraw, ImageFilter
+    from PIL import Image, ImageDraw, ImageChops
     if result.shape[1] != 1:
-        print("[Krea Regions] Detail passes require batch size 1.")
+        report["skip"] = "batch size"
+        status("Detail skipped. Use batch size 1.")
         return result
     try:
         image = Image.fromarray(result[:,0].permute(1,2,0).cpu().numpy())
+        debug=None
+        if opts.get("debug"):
+            from tempfile import mkdtemp
+            root=Path(__file__).resolve().parents[2]/"krea_regions_debug"
+            root.mkdir(exist_ok=True)
+            debug=Path(mkdtemp(dir=root,prefix="run-"))
+            status(f"Local diagnostics: {debug}")
+            image.save(debug/"original.png")
         w,h = image.size
         masks = [np.asarray(Image.fromarray(m[-route.h*route.w:].reshape(route.h,route.w).float().cpu().numpy())
                             .resize((w,h),Image.Resampling.BILINEAR)) for m in route.weights]
         for i in range(2):
             masks[i] = np.where(masks[i] > masks[1-i],masks[i],0)
+        body_masks=masks
+        if opts.get("silhouette") and (opts["body"] or opts.get("preview")):
+            try:
+                body_masks=silhouettes(image,masks,report)
+            except Exception as exc:
+                status(f"Body segmentation unavailable: {exc}. Skipping body.")
+                report["segmentation_error"]=type(exc).__name__
+                body_masks=[np.zeros_like(m) for m in masks]
+        if debug:
+            for i,m in enumerate(masks):
+                Image.fromarray((m*255).astype("uint8")).save(debug/f"region-{i+1}.png")
         if opts.get("preview"):
-            for color,m in zip(("#007aff","#ff832b"),masks):
+            report["overlay"] = True
+            status("Mask preview only. Detail passes skipped.")
+            try:
+                boxes=faces(image,masks,opts,report)
+            except Exception as exc:
+                status(f"Face preview unavailable: {exc}")
+                boxes=[None,None]
+            for color,m in zip(("#007aff","#ff832b"),body_masks):
                 image.paste(color,(0,0,w,h),Image.fromarray((m*135).astype("uint8")))
+            draw=ImageDraw.Draw(image)
+            for index,(x,y,a,b,_,confidence) in enumerate(report.get("detections",[]),1):
+                rect=(x,y,a,b)
+                side=boxes.index(rect) if rect in boxes else 2
+                color=("#007aff","#ff832b","#777777")[side]
+                draw.rectangle((x,y,x+a,y+b),outline=color,width=4)
+                text=f"{index} · "+("Left","Right","Skip")[side]
+                if confidence is not None:
+                    text+=f" {confidence:.0%}"
+                draw.text((x+5,y+5),text,fill="white",stroke_width=2,stroke_fill="black",font_size=20)
         else:
             for kind in ("body","face"):
                 if not opts[kind]:
@@ -89,49 +283,67 @@ def detail(result, model, generate, p, parts, route, layers, modules, names):
                 boxes = [None,None]
                 if kind == "face":
                     try:
-                        boxes = faces(image,masks)
+                        status("Detecting faces")
+                        boxes = faces(image,masks,opts,report)
+                        protected=face_masks(boxes,w,h)
+                        report["assigned_faces"] = sum(box is not None for box in boxes)
+                        status(f"Assigned {report['assigned_faces']} faces")
                     except Exception as exc:
-                        print(f"[Krea Regions] Skipping face detection. {exc}",flush=True)
+                        report["detector_error"] = type(exc).__name__
+                        status(f"Skipping face detection. {exc}")
                         continue
-                for i,m in enumerate(masks):
+                for i,m in enumerate(body_masks if kind=="body" else masks):
+                    started=time.perf_counter()
+                    key = kind+("_left" if i==0 else "_right")
                     if model.pipeline._interrupt:
                         return None
-                    if names[i] in (None,"Off","") or not m.any():
+                    if names[i] in (None,"Off",""):
                         continue
-                    import psutil
-                    if psutil.virtual_memory().available < 1.5 * 2**30:
-                        print("[Krea Regions] Less than 1.5 GiB RAM available. Skipping detail and keeping original.")
-                        return result
+                    if kind=="body" and not m.any():
+                        passes[key] = "empty mask"
+                        continue
                     if kind=="face":
                         if boxes[i] is None:
-                            print(f"[Krea Regions] No unique face for character {i+1}.")
+                            passes[key] = "no unique face"
+                            status(f"No unique face for character {i+1}.")
                             continue
                         x,y,a,b = boxes[i]
-                        region = Image.new("L",image.size)
-                        ImageDraw.Draw(region).ellipse((x,y,x+a,y+b),fill=255)
-                        region = region.filter(ImageFilter.GaussianBlur(max(2,a*.07)))
-                        region = Image.fromarray((np.asarray(region)*(m>0)).astype("uint8"))
+                        region = Image.fromarray((protected[i]*255).astype("uint8"))
                         pad = max(a,b)//2
                     else:
                         region = Image.fromarray((m/m.max()*255).astype("uint8"))
                         pad = 32
                     if not region.getbbox():
+                        passes[key] = "empty mask"
                         continue
                     l,t,r,b = region.getbbox()
                     rect = max(0,l-pad),max(0,t-pad),min(w,r+pad),min(h,b+pad)
+                    budget,free = crop_budget(status)
+                    report.setdefault("ram_free_gib",{})[key] = round(free,2)
+                    if not budget:
+                        passes[key] = "low RAM"
+                        status(f"{key} skipped · {free:.2f} GiB RAM free")
+                        continue
                     crop = image.crop(rect)
                     alpha = region.crop(rect)
                     unit = model.pipeline.compression*model.transformer.config.patch
-                    ratio = min(3, 768/math.sqrt(crop.width*crop.height), 1280/max(crop.size))
+                    ratio = min(3, budget/math.sqrt(crop.width*crop.height), 1280/max(crop.size))
                     size = tuple(int(d*ratio)//unit*unit for d in crop.size)
                     if min(size)<128:
+                        passes[key] = "crop too narrow"
+                        del crop,alpha
+                        continue
+                    multiplier=opts["scale"]*(opts[("leftScale","rightScale")[i]] if kind=="face" else 1)
+                    if not multiplier:
+                        passes[key]="zero multiplier"
+                        del crop,alpha
                         continue
                     def hook(a,b,strength):
                         def apply(module,inputs,output):
                             x = inputs[0]
-                            output.add_(F.linear(F.linear(x,a.to(x)),b.to(x)),alpha=strength*opts["scale"])
+                            output.add_(F.linear(F.linear(x,a.to(x)),b.to(x)),alpha=strength*multiplier)
                         return apply
-                    print(f"[Krea Regions] {kind} pass for character {i+1} at {size}",flush=True)
+                    status(f"{key} · {size[0]}×{size[1]} · {free:.2f} GiB RAM free")
                     with ExitStack() as stack:
                         for target,branches in layers.items():
                             for side,pair in branches:
@@ -147,10 +359,27 @@ def detail(result, model, generate, p, parts, route, layers, modules, names):
                         return None
                     patch = Image.fromarray(out[:,0].permute(1,2,0).cpu().numpy())
                     image.paste(patch.resize(crop.size,Image.Resampling.LANCZOS),rect,alpha)
-                    del out,patch
+                    after=image.crop(rect)
+                    diff=ImageChops.difference(crop,after)
+                    changed=int(np.any(np.asarray(diff),axis=2).sum())
+                    passes[key] = {"status":"applied" if changed else "unchanged","size":size,"denoise":opts[kind],
+                                   "changed_pixels":changed,"multiplier":multiplier,"seconds":round(time.perf_counter()-started,2)}
+                    if debug:
+                        for suffix,value in (("before",crop),("after",after),("mask",alpha),("diff",diff)):
+                            value.save(debug/f"{key}-{suffix}.png")
+                    del after,diff
+                    del out,patch,crop,alpha,region
+            status(" · ".join(k+" "+(v if isinstance(v,str) else str(v["changed_pixels"])+" px") for k,v in passes.items() if v!="disabled") or "Masks saved")
+        if debug:
+            image.save(debug/"output.png")
+            (debug/"report.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
         return torch.from_numpy(np.array(image)).permute(2,0,1).unsqueeze(1).contiguous().to(result)
     except Exception as exc:
         if model.pipeline._interrupt:
             return None
-        print(f"[Krea Regions] Keeping original image. Detail error: {exc}",flush=True)
+        report["detail_error"] = type(exc).__name__
+        for key,value in passes.items():
+            if isinstance(value,dict):
+                passes[key] = "discarded after error"
+        status(f"Keeping original image. Detail error: {exc}")
         return result

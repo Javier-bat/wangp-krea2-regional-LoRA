@@ -5,7 +5,7 @@ import json
 import math
 
 from shared.utils.plugins import WAN2GPPlugin
-from .regions import options, box_masks, detail
+from .regions import options, box_masks, detail, faces, face_masks, duplicate
 
 ROOT = Path(__file__).resolve().parents[2]
 MODELS = ["krea2_raw", "krea2_turbo"]
@@ -41,6 +41,7 @@ def controls(turbo=True):
     if turbo:
         yield dict(id="k2_mode", name="Identity routing", label="Identity separation", type="dropdown",
                    choices=[("Fixed · keep the split", "fixed"), ("Adaptive · adjust the split", "adaptive"),
+                            ("Adaptive Safe", "safe"), ("Face Protected · extra decode", "protected"),
                             ("Adaptive + refine each person", "finish")], default="adaptive",
                    info="Requires both prompts or [L] and [R]. Refinement adds two model passes.")
 
@@ -169,6 +170,7 @@ class Routing:
         self.weights = self.base
         self.text_side = 0
         self.individual = None
+        self.report = {"version":"0.4.1", "adaptive":False, "boost":False, "finish":False}
         self.split = LAYOUTS.get(layout)
 
     def configure(self, lengths, suffix=0):
@@ -242,11 +244,18 @@ class Routing:
         s = F.avg_pool2d(self.score.view(1,1,self.h,self.w), 3, 1, 1, count_include_pad=False).flatten()
         s = ((s-s.mean()) / s.std(unbiased=False).clamp_min(1e-6)).clamp(-2,2)
         x = (torch.arange(self.w, device=s.device)+.5)/self.w
-        distance = (self.split-x).repeat(self.h) + .085*s
+        shift = .085*s
+        feather = .065
+        if self.mode in ("safe","protected"):
+            shift = (shift*self.opts["adapt"]).clamp(-self.opts["shift"],self.opts["shift"])
+            feather = max(.001,self.opts["smooth"])
+        distance = (self.split-x).repeat(self.h) + shift
+        self.report["max_shift_pct"] = round(float(shift.abs().max())*100,2)
         scale = torch.maximum(*self.base).view(self.h,self.w).amax(1,keepdim=True)
-        self.update([(scale * (sign*distance.view(self.h,self.w)/.065).clamp(0,1)).reshape(-1,1).to(self.base[0])
+        self.update([(scale * (sign*distance.view(self.h,self.w)/feather).clamp(0,1)).reshape(-1,1).to(self.base[0])
                      for sign in (1,-1)])
         self.score = None
+        self.report["adaptive"] = True
         print("[Krea Regions] Adapted boundary from spatial attention.")
 
     def hook(self, branches, text_layer):
@@ -296,8 +305,11 @@ def attention(self, qkv, freqs=None, mask=None, txt_len=None, NAG=None, **kwargs
             boost = route.opts["boost"] * max(0, 1 - 2*(route.step-1)/route.steps)
             try:
                 out = grouped_attention(q,key,v,route.groups[early],boost,route.biases[early])
+                if boost:
+                    route.report["boost"] = True
             except BiasUnavailable:
                 route.opts["boost"] = 0
+                route.report["boost_fallback"] = True
                 print("[Krea Regions] SDPA bias unavailable. Continuing without attention boost.")
             if boost and not route.opts["boost"]:
                 out = grouped_attention(q,key,v,route.groups[early])
@@ -415,10 +427,77 @@ def individual_finish(stack, transformer, route):
                     return None
                 result.lerp_(prediction, route.weights[side][n:].to(result)*.75)
                 del prediction
+            route.report["finish"] = True
         finally:
             route.individual = None
         return result
     bind(stack,transformer,refine)
+
+
+def protected_callback(model,route,callback,names,stack):
+    import torch
+    import numpy as np
+    from PIL import Image
+    first=max(3,route.steps//2)
+    retry=max(first+1,3*route.steps//4)
+    pending={i for i,side in enumerate(("left","right"))
+             if names[i] not in (None,"","Off") and route.opts.get(side+"Face")!="skip"}
+    protected=[None,None]
+    attempted=set()
+    from models.krea2.krea2_main import _timesteps
+    from einops import rearrange
+    times=_timesteps(route.h*route.w,route.steps,0,1,"cpu",mu=1.15)
+    clean=None
+    def estimate(module,inputs,kwargs,velocity):
+        nonlocal clean
+        if pending and route.step in (first,retry) and velocity is not None and "img" in kwargs:
+            tokens=kwargs["img"][:,-velocity.shape[1]:]
+            patch=model.transformer.config.patch
+            clean=rearrange(tokens-times[route.step-1]*velocity,
+                            "b (h w) (c p q) -> b c (h p) (w q)",h=route.h,w=route.w,p=patch,q=patch)
+    stack.callback(model.transformer.register_forward_hook(estimate,with_kwargs=True).remove)
+    def run(step,latent,*args,**kwargs):
+        nonlocal clean
+        if (latent is not None and route.lengths and pending and route.step in (first,retry)
+                and route.step not in attempted and route.step<route.steps and not model.pipeline._interrupt):
+            attempted.add(route.step)
+            threshold=route.opts["firstConfidence" if route.step==first else "retryConfidence"]
+            summary=route.report.setdefault("protection",{"attempts":[]})
+            info={"step":route.step,"requested_threshold":threshold}
+            summary["attempts"].append(info)
+            try:
+                sample=clean if clean is not None else latent[:,:1].transpose(0,1)
+                info["source"]="x0" if clean is not None else "latent"
+                clean=None
+                pixels=model.pipeline._decode_latents_to_cpu_uint8(sample)
+                image=Image.fromarray(pixels[0].permute(1,2,0).cpu().numpy())
+                priors=[np.asarray(Image.fromarray(m.view(route.h,route.w).float().cpu().numpy()).resize(image.size))
+                        for m in route.base]
+                detected=faces(image,priors,route.opts,info,threshold)
+                boxes=protected.copy()
+                for i in pending:
+                    if detected[i] and not (protected[1-i] and duplicate(detected[i],protected[1-i])):
+                        boxes[i]=detected[i]
+                if boxes!=protected:
+                    masks=[torch.as_tensor(np.array(Image.fromarray(m).resize((route.w,route.h))),
+                                           device=sample.device).reshape(-1,1).clamp(0,1)
+                           for m in face_masks(boxes,*image.size)]
+                    weights=[m[-route.h*route.w:] for m in route.weights]
+                    corrected=[torch.maximum(m*(1-masks[1-i]),masks[i]) for i,m in enumerate(weights)]
+                    route.update([torch.where(m>corrected[1-i],m,0).to(weights[i]) for i,m in enumerate(corrected)])
+                    protected[:]=boxes
+                    pending.difference_update(i for i,box in enumerate(boxes) if box)
+                    info["applied_at_step"]=route.step
+                    summary["applied_at_step"]=route.step
+                summary["assigned"]=protected.copy()
+                info["protected"]=protected.copy()
+                print(f"[Krea Regions] Face Protected step {route.step}: {sum(map(bool,protected))} protected, threshold {info['threshold']}",flush=True)
+            except Exception as exc:
+                info["error"]=type(exc).__name__
+                print(f"[Krea Regions] Intermediate face protection skipped: {exc}")
+        if callback:
+            return callback(step,latent,*args,**kwargs)
+    return run
 
 
 def install():
@@ -450,9 +529,18 @@ def install():
         if parts and self.base_model_type != "krea2_turbo":
             raise ValueError("Independent character prompts require Krea 2 Turbo.")
         route = Routing(h,w,cfg,self.pipeline.runtime_device,p["sampling_steps"])
+        if parts and route.opts["layout"]=="boxes" and route.opts.get("framing"):
+            parts=list(parts)
+            for i,(l,t,r,b) in enumerate(route.opts["boxes"]):
+                horizontal="left" if l+r<.8 else "right" if l+r>1.2 else "center"
+                framing="distant full figure" if b-t<.45 else "medium distance" if b-t<.76 else "foreground"
+                parts[i+1]+=f" Positioned at the {horizontal}, {framing}."
+            route.report["framing"]=True
         modules = dict(self.transformer.named_modules())
         with ExitStack() as stack:
             hooks = stack.enter_context(ExitStack())
+            if parts and route.mode=="protected" and int(p["batch_size"])==1:
+                p["callback"]=protected_callback(self,route,p["callback"],names,hooks)
             if parts:
                 separate_context(hooks,self,parts,route)
                 if route.mode == "finish":
@@ -472,6 +560,7 @@ def install():
                 if not count:
                     raise ValueError("No active regional projections for " + name)
                 print(f"[Krea Regions] {side}: {count} active projections.")
+                route.report[side+"_projections"] = count
             # Stage once if there is headroom. In particular, do not upload
             # both MLP adapters again for every chunk of the same projection.
             device = self.pipeline.runtime_device
@@ -495,11 +584,21 @@ def install():
                     module._routing = route,index
                     hooks.callback(delattr,module,"_routing")
                     bind(hooks,module,method)
-            result = original(self,*args,**kwargs)
+            result = original(*params.args,**params.kwargs)
             hooks.close()
-            if result is None or self.base_model_type != "krea2_turbo":
-                return result
-            return detail(result,self,original,p,parts,route,layers,modules,names)
+            if result is None:
+                return None
+            # Keep the spatial weights for crops, release only per-step routing data.
+            for attr in ("groups","biases","solo_groups","strong","score","text","base"):
+                vars(route).pop(attr,None)
+            if self.base_model_type == "krea2_turbo":
+                result = detail(result,self,original,p,parts,route,layers,modules,names)
+            if result is None:
+                return None
+            print("[Krea Regions] Summary",json.dumps(route.report),flush=True)
+            if callable(p.get("set_progress_status")):
+                return {"x":result,"overridden_inputs":{"k2_execution":route.report}}
+            return result
     generate._regional = True
     model_factory.generate = generate
 

@@ -1,4 +1,15 @@
-# Krea 2 Regional LoRA 0.3.1
+# Krea 2 Regional LoRA 0.4.1
+
+## New in 0.4
+
+Version 0.4.1 uses the transformer's clean image estimate (`x0`) for intermediate face detection. This reuses the current prediction without another transformer pass. Look for `"source": "x0"` and `applied_at_step` in the protection report. Final overlay rectangles alone do not confirm that protection ran during sampling.
+
+- **Adaptive Safe** limits attention-driven movement on preset layouts. Default strength is 0.5 and maximum displacement is 4% of the image width. Custom boxes keep their original placement.
+- **Face Protected** checks a decoded preview halfway through Turbo sampling and retries near 75% only for missing, enabled faces when steps remain. Requires two prompts, batch 1 and at least four steps. At eight steps the checks run at steps 4 and 6. Face assignment controls set the intermediate thresholds (0.65 and 0.75). YuNet still uses 0.85 on final images, YOLO uses 0.55 and Haar has no confidence scores. Intermediate checks reject implausible sizes, aspect ratios, duplicates and weak regional matches. See `k2_execution.protection.attempts` for scores and assignments. Each check costs an extra VAE decode. Thresholds are experimental.
+- **Voronoi extension** expands custom box influence into unused space toward the nearest rectangle. Try 0.20. Priority resolves overlapping interiors. **Box framing hints** append position and apparent distance to regional descriptions based on box position and height.
+- **Face assignment** uses mask coverage and distance. Check numbered detections with Output mask overlay. Assign Face 1 or 2 from left to right, or skip a side. Conflicting assignments skip both. Face multipliers stack with the shared detail multiplier. Detection order can change between the intermediate preview, final image and body passes.
+- **Optional local models** require Ultralytics and trusted weights beside plugin.py. Select YOLOv8 to use face_yolov8m.pt with OpenCV fallback. Person silhouettes use yolov8n-seg.pt when present, otherwise OpenCV GrabCut estimates foreground. Inspect masks before relying on them.
+- **Save debug files** writes private originals, masks, crop comparisons, differences and a report under the application's krea_regions_debug folder. Disabled by default. Changed pixels describe each crop before output encoding, not identity quality.
 
 Place two character LoRAs in one composition. This is an experimental Wan2GP plugin. Identity separation depends on framing, the adapters and the base model.
 
@@ -12,7 +23,13 @@ git clone https://github.com/Javier-bat/wangp-krea2-regional-LoRA.git plugins/kr
 
 Enable one copy of the plugin. Use a Wan2GP build with eight custom settings per model, plugin JavaScript support and the Krea 2 native LoRA preprocessor.
 
-Optional face refinement requires OpenCV. For builds without Haar cascades (including OpenCV 5), place the [YuNet ONNX file](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) named `face_detection_yunet_2023mar.onnx` beside `plugin.py`. No model is downloaded automatically. If detection is unavailable, completed body passes are preserved. If available system RAM falls below 1.5 GiB before a crop, the plugin returns the original generation.
+Optional face refinement requires OpenCV. For builds without Haar cascades (including OpenCV 5), place the [YuNet ONNX file](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) named `face_detection_yunet_2023mar.onnx` beside `plugin.py`. No model is downloaded automatically. If detection is unavailable, completed body passes are preserved.
+
+## Detail progress and memory
+
+The plugin releases sampling-only routing buffers before refinement. It does not unload the model, adapters or prompt cache. Below 1.5 GiB of free RAM it collects unreachable objects and checks again. The crop pixel budget drops from 768² to 512² below 1.5 GiB and to 384² below 1 GiB. Below 0.75 GiB the current crop is skipped. These thresholds are experimental and cannot prevent every allocation failure.
+
+Watch the Wan2GP progress line during refinement. The console summary and the `k2_execution` output metadata field distinguish requested settings from completed operations. For example, `face_left` can show an applied crop with its size and denoise, or a reason such as low RAM or no unique face. Metadata requires a host and output format that preserve generation settings.
 
 Restart WanGP and select Krea 2 Turbo in the generation form. No separate tab is required. Select two adapters in Left character LoRA and Right character LoRA. Leave both Off for normal inference. Do not also load them globally. Disable NAG, prompt rewriting, compilation and CUDA graph capture. Use batch size 1.
 
@@ -65,7 +82,6 @@ The console reports regional pairs, skipped global pairs and active projections 
 ## Planned improvements
 
 - Improve face assignment for profiles, hugs and partial occlusion.
-- Extend masks beyond box edges without mixing adjacent identities.
 - Read suggested triggers and strengths from local metadata.
 - Explore more characters and scene or outfit references in Krea 2 Edit.
 

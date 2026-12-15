@@ -1,0 +1,123 @@
+;(() => {
+  if (window.kreaRegions03) return;
+  window.kreaRegions03 = true;
+  const colors = ["#287fe5", "#df7024"];
+  function mount(field, turbo) {
+    const panel = document.createElement("div");
+    panel.className = "kr-editor";
+    panel.style.cssText = "display:grid;gap:9px;width:100%;color:var(--body-text-color);font-size:14px";
+    panel.innerHTML = '<select aria-label="Layout"><option value="hug">Hug · softer lower half</option><option value="split">Side by side</option><option value="left40">Left 40%</option><option value="left60">Right 40%</option><option value="boxes">Custom boxes</option></select>'+
+      '<div class="boxes"><div style="display:flex;gap:6px;flex-wrap:wrap"><button type="button">1 · Left</button><button type="button">2 · Right</button></div><canvas style="display:block;touch-action:none;margin:8px auto;max-width:100%;cursor:crosshair"></canvas>Drag inside to move, drag corners to resize or draw outside to replace. Custom boxes stay fixed.<br><label>Overlap priority <select><option value="0">1 · Left</option><option value="1">2 · Right</option></select></label></div>';
+    const [layout, priority] = panel.querySelectorAll("select");
+    const canvas = panel.querySelector("canvas"), ctx = canvas.getContext("2d");
+    const buttons = [...panel.querySelectorAll("button")];
+    let state, last, selected = 0, drag, aspect;
+    function save() {
+      last = JSON.stringify(state);
+      field.value = last;
+      field.dispatchEvent(new Event("input",{bubbles:true}));
+      draw();
+    }
+    layout.onchange = () => {state.layout=layout.value; save()};
+    priority.onchange = () => {state.priority=Number(priority.value); save()};
+    const sync = [];
+    if (turbo) {
+      for (const [key,title,value,max] of [["boost","Early attention boost",0.5,3],["body","Body denoise",0.3,1],["face","Face denoise",0.4,1],["scale","Detail LoRA multiplier",0.7,2],["preview","Output mask overlay",0,0]]) {
+        const row = document.createElement("div");
+        row.innerHTML = '<label><input type="checkbox"> '+title+'</label> <output></output><input type="range" min="0.05" step="0.05" style="width:100%">';
+        const [check, slider] = row.querySelectorAll("input");
+        slider.max=max;
+        if(key==="scale") check.hidden=true;
+        check.onchange=slider.oninput=()=>{
+          state[key]=max ? (check.checked || key==="scale" ? Number(slider.value) : 0) : check.checked;
+          save(); refresh();
+        };
+        function refresh(){
+          const v=state[key] ?? (key==="scale"?value:0);
+          check.checked=!!v;
+          slider.value=v||value;
+          slider.hidden=!max || !v;
+          row.querySelector("output").textContent=max && v ? Number(v).toFixed(2) : "";
+        }
+        sync.push(refresh);
+        panel.append(row);
+      }
+    }
+    for(const el of panel.querySelectorAll("button,select")) el.style.cssText="padding:6px;border:1px solid var(--border-color-primary);border-radius:6px;background:var(--background-fill-secondary);color:inherit";
+    function draw(){
+      panel.querySelector(".boxes").hidden=state.layout!=="boxes";
+      if(state.layout!=="boxes")return;
+      const W=canvas.width,H=canvas.height;
+      ctx.fillStyle="#192232";ctx.fillRect(0,0,W,H);
+      for(const i of [1-selected,selected]){
+        const [x,y,r,b]=state.boxes[i].map((v,j)=>v*(j%2?H:W));
+        buttons[i].style.borderColor=colors[i];
+        buttons[i].style.fontWeight=i===selected?"bold":"normal";
+        ctx.fillStyle=colors[i]+"55";ctx.fillRect(x,y,r-x,b-y);
+        ctx.strokeStyle=colors[i];ctx.lineWidth=i===selected?4:2;ctx.strokeRect(x,y,r-x,b-y);
+        ctx.fillStyle="white";ctx.font="bold 18px sans-serif";ctx.fillText(i+1,x+8,y+23);
+        if(i===selected)for(const a of [x,r])for(const c of [y,b])ctx.fillRect(a-5,c-5,10,10);
+      }
+    }
+    buttons.forEach((b,i)=>b.onclick=()=>{selected=i;draw()});
+    const clamp=(x,a=0,b=1)=>Math.min(b,Math.max(a,x));
+    function point(e){
+      const r=canvas.getBoundingClientRect();
+      return [clamp((e.clientX-r.left)/r.width),clamp((e.clientY-r.top)/r.height)];
+    }
+    canvas.onpointerdown=e=>{
+      const [x,y]=point(e), box=state.boxes[selected], [l,t,r,b]=box;
+      const nearX=Math.min(Math.abs(x-l),Math.abs(x-r))*canvas.clientWidth<14;
+      const nearY=Math.min(Math.abs(y-t),Math.abs(y-b))*canvas.clientHeight<14;
+      const corner=nearX&&nearY;
+      drag={box,x,y,move:!corner&&x>=l&&x<=r&&y>=t&&y<=b,
+        a:corner?(x<(l+r)/2?r:l):x,c:corner?(y<(t+b)/2?b:t):y};
+      canvas.setPointerCapture(e.pointerId);
+    };
+    canvas.onpointermove=e=>{
+      if(!drag)return;
+      const [x,y]=point(e),{box:[l,t,r,b],a,c}=drag;
+      const dx=clamp(x-drag.x,-l,1-r),dy=clamp(y-drag.y,-t,1-b);
+      if(!drag.move&&(Math.abs(x-a)<.05||Math.abs(y-c)<.05))return;
+      state.boxes[selected]=(drag.move?[l+dx,t+dy,r+dx,b+dy]:[Math.min(x,a),Math.min(y,c),Math.max(x,a),Math.max(y,c)]).map(v=>+v.toFixed(4));
+      draw();
+    };
+    canvas.onpointerup=canvas.onpointercancel=()=>{drag=null;save()};
+    field.closest("label").after(panel);
+    const previous=field.style.display;
+    field.style.display="none";
+    return {field,panel,turbo,remove(){panel.remove();field.style.display=previous},update(){
+      const root=field.getRootNode();
+      const res=root.querySelector("#wangp-resolution input")?.value?.match(/(\d{2,5})\s*[x×]\s*(\d{2,5})/i);
+      const labels=[...root.querySelectorAll("label")];
+      buttons.forEach((btn,i)=>{
+        const side=i?"Right":"Left";
+        const find=key=>labels.find(l=>l.textContent.includes(side+" "+key));
+        const name=find("character LoRA")?.querySelector("input")?.value?.split("/").pop();
+        const strength=find("strength")?.querySelector("input[type=number]")?.value;
+        const title=(i+1)+" · "+side+" · "+(name||"Off")+(strength?" × "+strength:"");
+        if(btn.textContent!==title)btn.textContent=title;
+        btn.title=find("prompt")?.querySelector("textarea")?.value||title;
+        btn.style.overflowWrap="anywhere";
+      });
+      const ratio=res?+res[1]/+res[2]:1;
+      if(last===field.value && aspect===ratio)return;
+      aspect=ratio;
+      canvas.width=Math.round(360*Math.min(1,ratio));canvas.height=Math.round(360*Math.min(1,1/ratio));
+      last=field.value;
+      state={boxes:[[0,0,.5,1],[.5,0,1,1]],priority:0,...(last.startsWith("{")?JSON.parse(last):{layout:last||"hug"})};
+      layout.value=state.layout;priority.value=state.priority;
+      sync.forEach(fn=>fn());draw();
+    }};
+  }
+  let editor;
+  setInterval(()=>{
+    const root=document.querySelector("gradio-app")?.shadowRoot||document;
+    const field=[...root.querySelectorAll("textarea")].find(el=>el.closest("label")?.textContent.includes("Krea regions ·"));
+    const turbo=field?.closest("label").textContent.includes("Turbo");
+    if(editor && (editor.field!==field||editor.turbo!==turbo||!editor.panel.isConnected)){editor.remove();editor=null}
+    if(!field)return;
+    try {editor??=mount(field,turbo);editor.update()}
+    catch(err){editor?.remove();editor=null;console.warn("Krea regions editor",err)}
+  },500);
+})();

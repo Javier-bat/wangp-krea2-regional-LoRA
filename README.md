@@ -1,4 +1,6 @@
-# Krea 2 Regional LoRA 0.4.1
+# Krea 2 Regional LoRA 0.4.2
+
+Turbo now uses five native settings. Both character prompts and identity separation are stored inside the regional editor. Older queue/API requests with separate prompt fields are accepted. When reloading older images through the form, check both prompts and the separation mode before generating.
 
 ## New in 0.4
 
@@ -21,7 +23,7 @@ Install from the repository URL in the Wan2GP plugin manager, or run this comman
 git clone https://github.com/Javier-bat/wangp-krea2-regional-LoRA.git plugins/krea2_regions
 ```
 
-Enable one copy of the plugin. Use a Wan2GP build with eight custom settings per model, plugin JavaScript support and the Krea 2 native LoRA preprocessor.
+Enable one copy of the plugin. Use a Wan2GP build with five available custom settings, plugin JavaScript support and the Krea 2 native LoRA preprocessor.
 
 Optional face refinement requires OpenCV. For builds without Haar cascades (including OpenCV 5), place the [YuNet ONNX file](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) named `face_detection_yunet_2023mar.onnx` beside `plugin.py`. No model is downloaded automatically. If detection is unavailable, completed body passes are preserved.
 

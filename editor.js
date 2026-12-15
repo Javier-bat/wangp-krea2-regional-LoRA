@@ -2,6 +2,52 @@
   if (window.kreaRegions03) return;
   window.kreaRegions03 = true;
   const colors = ["#287fe5", "#df7024"];
+  let expanded=false;
+  function accordion(field,turbo){
+    // Keep Gradio's rows in place so its bindings survive model changes.
+    const title=document.createElement("button");
+    title.type="button";
+    title.style.cssText="display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:12px 14px;border:1px solid var(--border-color-primary,#aaa);border-radius:8px;background:var(--background-fill-secondary);color:var(--body-text-color);font-size:14px;font-weight:600;cursor:pointer";
+    const caption=document.createElement("span"),arrow=document.createElement("span");
+    caption.textContent="Krea 2 Regional LoRA · "+(turbo?"Turbo":"Raw");
+    arrow.setAttribute("aria-hidden","true");
+    title.append(caption,arrow);
+    const style=document.createElement("style");
+    style.textContent=".kr-regions-folded{display:none!important}";
+    title.append(style);
+    let rows=[];
+    function render(){
+      title.setAttribute("aria-expanded",String(expanded));
+      arrow.textContent=expanded?"▾":"▸";
+      for(const row of rows)row.classList.toggle("kr-regions-folded",!expanded);
+    }
+    title.onclick=()=>{expanded=!expanded;render()};
+    function clear(){
+      for(const row of rows)row.classList.remove("kr-regions-folded");
+      rows=[];
+      title.remove();
+    }
+    function update(){
+      const last=field.closest(".gradio-row,.row");
+      if(!last){clear();return}
+      const siblings=[...last.parentElement.children];
+      const end=siblings.indexOf(last);
+      const candidates=siblings.slice(0,end+1).filter(el=>el.matches(".gradio-row,.row"));
+      const names=["Left character LoRA","Right character LoRA","Left strength","Right strength"];
+      const controls=names.map(name=>candidates.findLast(el=>el.textContent.includes(name)));
+      if(controls.some(el=>!el)){clear();return}
+      const next=candidates.filter(el=>controls.includes(el)||el===last);
+      if(next.length===rows.length&&next.every((el,i)=>el===rows[i])&&title.isConnected){
+        for(const row of rows)row.classList.toggle("kr-regions-folded",!expanded);
+        return;
+      }
+      clear();
+      rows=next;
+      rows[0].before(title);
+      render();
+    }
+    return {update,clear};
+  }
   function mount(field, turbo) {
     const panel = document.createElement("div");
     panel.className = "kr-editor";
@@ -22,6 +68,35 @@
     priority.onchange = () => {state.priority=Number(priority.value); save()};
     const sync = [];
     if (turbo) {
+      const prompts = document.createElement("div");
+      prompts.style.cssText="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr))";
+      for(const side of ["left","right"]){
+        const key="k2_"+side+"_prompt";
+        const label=document.createElement("label");
+        label.style.minWidth="0";
+        label.textContent=(side==="left"?"Left":"Right")+" prompt";
+        const input=document.createElement("textarea");
+        input.rows=4;
+        input.placeholder="Trigger, appearance and action";
+        input.style.cssText="display:block;width:100%;box-sizing:border-box;resize:vertical;padding:9px;margin-top:5px;border:1px solid var(--border-color-primary,#888);border-radius:6px;color:inherit;background:var(--background-fill-secondary)";
+        input.oninput=()=>{state[key]=input.value;save()};
+        sync.push(()=>{input.value=state[key]??""});
+        label.append(input);
+        prompts.append(label);
+      }
+      const routing=document.createElement("label");
+      routing.textContent="Identity separation";
+      const mode=document.createElement("select");
+      mode.style.width="100%";
+      for(const [id,title] of [["fixed","Fixed"],["adaptive","Adaptive"],["safe","Adaptive Safe"],["protected","Face Protected · extra decode"],["finish","Adaptive + refine each person"]]){
+        mode.add(new Option(title,id));
+      }
+      mode.onchange=()=>{state.k2_mode=mode.value;save()};
+      sync.push(()=>{mode.value=state.k2_mode??"adaptive"});
+      routing.append(mode);
+      const hint=document.createElement("small");
+      hint.textContent="Keep the scene in the main prompt. Fill both character prompts or leave both blank for spatial LoRAs only.";
+      panel.prepend(prompts,hint,routing);
       for (const [key,title,value,max] of [["boost","Early attention boost",0.5,3],["body","Body denoise",0.3,1],["face","Face denoise",0.4,1],["scale","Detail LoRA multiplier",0.7,2],["preview","Output mask overlay",0,0]]) {
         const row = document.createElement("div");
         const toggle = key !== "scale";
@@ -126,7 +201,7 @@
       extra("silhouette","Person silhouettes",0,onOff);
       extra("debug","Save debug files",0,onOff);
     }
-    for(const el of panel.querySelectorAll(".boxes button,select")) el.style.cssText="padding:6px;border:1px solid var(--border-color-primary);border-radius:6px;background:var(--background-fill-secondary);color:inherit";
+    for(const el of panel.querySelectorAll(".boxes button,select")) el.style.cssText+=";padding:6px;border:1px solid var(--border-color-primary);border-radius:6px;background:var(--background-fill-secondary);color:inherit";
     function draw(){
       panel.querySelector(".boxes").hidden=state.layout!=="boxes";
       if(state.layout!=="boxes")return;
@@ -169,7 +244,9 @@
     field.closest("label").after(panel);
     const previous=field.style.display;
     field.style.display="none";
-    return {field,panel,turbo,remove(){panel.remove();field.style.display=previous},update(){
+    const fold=accordion(field,turbo);
+    return {field,panel,turbo,remove(){fold.clear();panel.remove();field.style.display=previous},update(){
+      fold.update();
       const root=field.getRootNode();
       const res=root.querySelector("#wangp-resolution input")?.value?.match(/(\d{2,5})\s*[x×]\s*(\d{2,5})/i);
       const labels=[...root.querySelectorAll("label")];

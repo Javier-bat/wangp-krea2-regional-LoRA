@@ -29,21 +29,8 @@ def controls(turbo=True):
         label = side.title() + " strength"
         yield dict(id="k2_"+side+"_strength", name=label, label=label,
                    type="float", min=0, max=2, inc=.05, default=1.0)
-    if turbo:
-        for side in ("left", "right"):
-            label = side.title() + " prompt"
-            yield dict(id="k2_"+side+"_prompt", name=label, label=label, type="text", default="",
-                       lines=4, placeholder="Trigger, appearance and action",
-                       info="Describe this person only. Keep the scene in the main prompt." if side=="left"
-                       else "Fill both prompts to separate identities. Leave both blank for spatial LoRAs only.")
     yield dict(id="k2_layout", name="Regional layout", label="Krea regions · "+("Turbo" if turbo else "Raw"),
-               type="text", default="hug", lines=1, info="hug, split, left40, right40 or custom layout JSON")
-    if turbo:
-        yield dict(id="k2_mode", name="Identity routing", label="Identity separation", type="dropdown",
-                   choices=[("Fixed · keep the split", "fixed"), ("Adaptive · adjust the split", "adaptive"),
-                            ("Adaptive Safe", "safe"), ("Face Protected · extra decode", "protected"),
-                            ("Adaptive + refine each person", "finish")], default="adaptive",
-                   info="Requires both prompts or [L] and [R]. Refinement adds two model passes.")
+               type="text", default="hug")
 
 
 def masks(h, w, layout, device, dtype):
@@ -170,7 +157,7 @@ class Routing:
         self.weights = self.base
         self.text_side = 0
         self.individual = None
-        self.report = {"version":"0.4.1", "adaptive":False, "boost":False, "finish":False}
+        self.report = {"version":"0.4.2", "adaptive":False, "boost":False, "finish":False}
         self.split = LAYOUTS.get(layout)
 
     def configure(self, lengths, suffix=0):
@@ -525,6 +512,13 @@ def install():
             raise ValueError("Disable NAG for regional Krea 2.")
         align = self.pipeline.compression * self.transformer.config.patch
         h, w = (int(p[k]) // align for k in ("height", "width"))
+        if self.base_model_type == "krea2_turbo":
+            # Older queued tasks and API clients may still supply separate keys.
+            packed = options(cfg.get("k2_layout") or "hug")
+            cfg = dict(cfg)
+            for key in ("k2_left_prompt","k2_right_prompt","k2_mode"):
+                if key in packed:
+                    cfg[key] = packed[key]
         parts = split_prompt(p["input_prompt"], cfg)
         if parts and self.base_model_type != "krea2_turbo":
             raise ValueError("Independent character prompts require Krea 2 Turbo.")

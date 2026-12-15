@@ -1,6 +1,6 @@
 {
   "name": "Krea 2 Regional LoRA",
-  "version": "0.4.2",
+  "version": "0.5.0.1",
   "url": "https://github.com/Javier-bat/wangp-krea2-regional-LoRA.git",
   "type": ["app"],
   "description": "Place two character LoRAs in one Krea 2 image. Draw regions in Raw or Turbo. Turbo adds independent prompts, early attention boost and optional face and body refinement."

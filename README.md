@@ -1,4 +1,14 @@
-# Krea 2 Regional LoRA 0.4.2
+# Krea 2 Regional LoRA 0.5.0.1
+
+## Queued prompts
+
+For paragraph queues, separate requests with a blank line. Each regional request needs its own scene and one ordered pair of [L] and [R] markers. Apply updates the selected side in every marked request, skips existing triggers and leaves unmarked requests untouched. An invalid pair blocks the entire edit and identifies the request.
+
+## Character management
+
+Expand Krea 2 Regional LoRA. Refresh LoRAs rescans the local Krea 2 folder, including subfolders. Select a file to inspect trigger and strength suggestions. Each field shows its source. Saved overrides take precedence over adjacent JSON and embedded metadata. Unknown values stay blank.
+
+Apply uses the selected strength and prepends the trigger to the Turbo character prompt. Check for a previous trigger when changing characters. For a range, enter one value first. Raw uses the main prompt, so add its trigger manually. Save defaults writes the two fields to a separate `<stem>.regions.json` beside the adapter. Blank fields fall back to other metadata. Refresh keeps current prompts and slider settings. Requires Wan2GP with plugin web app support.
 
 Turbo now uses five native settings. Both character prompts and identity separation are stored inside the regional editor. Older queue/API requests with separate prompt fields are accepted. When reloading older images through the form, check both prompts and the separation mode before generating.
 
@@ -45,7 +55,7 @@ Restart WanGP and select Krea 2 Turbo in the generation form. No separate tab is
 | Krea regions | Hug |
 | Identity separation | Adaptive |
 
-The shared prompt sets the composition, lighting and location. Each character field should describe one person and include the trigger. Use the same framing on both sides. Alternatively write `scene [L] left [R] right` in the main prompt and leave both fields blank. Without either form of regional text only spatial image adapters are applied. Raw supports spatial mode only. Edit models are excluded.
+The shared prompt sets the composition, lighting and location. Each character field should describe one person and include the trigger. Use the same framing on both sides. Alternatively write `scene [L] left [R] right` in the main prompt to override both character fields. Apply targets the corresponding marked section. Removing the markers restores the separate fields. Without either form of regional text only spatial image adapters are applied. Raw supports spatial mode only. Edit models are excluded.
 
 ## Modes
 
@@ -84,6 +94,5 @@ The console reports regional pairs, skipped global pairs and active projections 
 ## Planned improvements
 
 - Improve face assignment for profiles, hugs and partial occlusion.
-- Read suggested triggers and strengths from local metadata.
 - Explore more characters and scene or outfit references in Krea 2 Edit.
 

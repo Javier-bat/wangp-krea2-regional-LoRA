@@ -2,6 +2,7 @@
   if (window.kreaRegions03) return;
   window.kreaRegions03 = true;
   const colors = ["#287fe5", "#df7024"];
+  /* CHARACTER_MANAGER */
   let expanded=false;
   function accordion(field,turbo){
     // Keep Gradio's rows in place so its bindings survive model changes.
@@ -55,6 +56,11 @@
     panel.innerHTML = '<select aria-label="Layout"><option value="hug">Hug · softer lower half</option><option value="split">Side by side</option><option value="left40">Left 40%</option><option value="left60">Right 40%</option><option value="boxes">Custom boxes</option></select>'+
       '<div class="boxes"><div style="display:flex;gap:6px;flex-wrap:wrap"><button type="button">1 · Left</button><button type="button">2 · Right</button></div><canvas style="display:block;touch-action:none;margin:8px auto;max-width:100%;cursor:crosshair"></canvas>Drag inside to move, drag corners to resize or draw outside to replace. Custom boxes stay fixed.<br><label>Overlap priority <select><option value="0">1 · Left</option><option value="1">2 · Right</option></select></label></div>';
     const [layout, priority] = panel.querySelectorAll("select");
+    const layoutTitle=document.createElement("label");
+    layoutTitle.textContent="Regional layout";
+    layout.before(layoutTitle);
+    layoutTitle.append(layout);
+    layout.style.width="100%";
     const canvas = panel.querySelector("canvas"), ctx = canvas.getContext("2d");
     const buttons = [...panel.querySelectorAll("button")];
     let state, last, selected = 0, drag, aspect;
@@ -67,8 +73,9 @@
     layout.onchange = () => {state.layout=layout.value; save()};
     priority.onchange = () => {state.priority=Number(priority.value); save()};
     const sync = [];
+    const prompts=document.createElement("div");
     if (turbo) {
-      const prompts = document.createElement("div");
+
       prompts.style.cssText="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr))";
       for(const side of ["left","right"]){
         const key="k2_"+side+"_prompt";
@@ -76,7 +83,7 @@
         label.style.minWidth="0";
         label.textContent=(side==="left"?"Left":"Right")+" prompt";
         const input=document.createElement("textarea");
-        input.rows=4;
+        input.rows=2;
         input.placeholder="Trigger, appearance and action";
         input.style.cssText="display:block;width:100%;box-sizing:border-box;resize:vertical;padding:9px;margin-top:5px;border:1px solid var(--border-color-primary,#888);border-radius:6px;color:inherit;background:var(--background-fill-secondary)";
         input.oninput=()=>{state[key]=input.value;save()};
@@ -96,7 +103,7 @@
       routing.append(mode);
       const hint=document.createElement("small");
       hint.textContent="Keep the scene in the main prompt. Fill both character prompts or leave both blank for spatial LoRAs only.";
-      panel.prepend(prompts,hint,routing);
+      hint.className="kr-hint"; panel.prepend(hint,routing);
       for (const [key,title,value,max] of [["boost","Early attention boost",0.5,3],["body","Body denoise",0.3,1],["face","Face denoise",0.4,1],["scale","Detail LoRA multiplier",0.7,2],["preview","Output mask overlay",0,0]]) {
         const row = document.createElement("div");
         const toggle = key !== "scale";
@@ -244,8 +251,18 @@
     field.closest("label").after(panel);
     const previous=field.style.display;
     field.style.display="none";
+    const manager=characterManager(field,panel,turbo,prompts,(side,word)=>{
+
+      const key="k2_"+side+"_prompt", previous=state[key]||"";
+      if(!hasTrigger(previous,word)){
+        state[key]=previous?word+", "+previous:word;
+        sync.forEach(fn=>fn());
+        save();
+      }
+    });
     const fold=accordion(field,turbo);
-    return {field,panel,turbo,remove(){fold.clear();panel.remove();field.style.display=previous},update(){
+    return {field,panel,turbo,remove(){manager.remove();fold.clear();panel.remove();field.style.display=previous},update(){
+      manager.update();
       fold.update();
       const root=field.getRootNode();
       const res=root.querySelector("#wangp-resolution input")?.value?.match(/(\d{2,5})\s*[x×]\s*(\d{2,5})/i);
@@ -253,7 +270,7 @@
       buttons.forEach((btn,i)=>{
         const side=i?"Right":"Left";
         const find=key=>labels.find(l=>l.textContent.includes(side+" "+key));
-        const name=find("character LoRA")?.querySelector("input")?.value?.split("/").pop();
+        const name=find("character LoRA")?.querySelector("textarea")?.value?.split("/").pop();
         const strength=find("strength")?.querySelector("input[type=number]")?.value;
         const title=(i+1)+" · "+side+" · "+(name||"Off")+(strength?" × "+strength:"");
         if(btn.textContent!==title)btn.textContent=title;

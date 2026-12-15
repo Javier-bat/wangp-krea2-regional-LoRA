@@ -18,13 +18,10 @@ def folder():
 
 
 def controls(turbo=True):
-    root = folder()
-    files = sorted(p.relative_to(root).as_posix() for p in root.rglob("*.safetensors"))
-    choices = [("Off", "Off")] + [(Path(f).stem + (" · " + str(Path(f).parent) if "/" in f else ""), f) for f in files]
     # Each pair occupies one WanGP row. Keep the same column for each person.
     for side in ("left", "right"):
         label = side.title() + " character LoRA"
-        yield dict(id="k2_"+side, label=label, name=label, type="dropdown", choices=choices, default="Off")
+        yield dict(id="k2_"+side, label=label, name=label, type="text", default="Off")
     for side in ("left", "right"):
         label = side.title() + " strength"
         yield dict(id="k2_"+side+"_strength", name=label, label=label,
@@ -84,11 +81,11 @@ def load_pairs(root, name, strength, modules, transformer, model_type):
 def split_prompt(prompt, cfg):
     fields = [(cfg.get("k2_"+side+"_prompt") or "").strip() for side in ("left", "right")]
     if "[L]" in prompt or "[R]" in prompt:
-        if any(fields) or prompt.count("[L]") != 1 or prompt.count("[R]") != 1 or prompt.index("[L]") > prompt.index("[R]"):
-            raise ValueError("Use either the two character fields or scene [L] left [R] right.")
+        if prompt.count("[L]") != 1 or prompt.count("[R]") != 1 or prompt.index("[L]") > prompt.index("[R]"):
+            raise ValueError("Use one [L] followed by one [R] in the main prompt.")
         prompt, rest = prompt.split("[L]")
         fields = rest.split("[R]")
-    if not any(fields):
+    elif not any(fields):
         return None
     if not all(t.strip() for t in [prompt, *fields]):
         raise ValueError("Fill the shared scene and both character prompts.")
@@ -157,7 +154,7 @@ class Routing:
         self.weights = self.base
         self.text_side = 0
         self.individual = None
-        self.report = {"version":"0.4.2", "adaptive":False, "boost":False, "finish":False}
+        self.report = {"version":"0.5.0.1", "adaptive":False, "boost":False, "finish":False}
         self.split = LAYOUTS.get(layout)
 
     def configure(self, lengths, suffix=0):
@@ -350,21 +347,34 @@ def separate_context(stack, model, parts, route):
         suffix = encoder.prompt_template_encode_suffix_start_idx
         common = parts[0].rstrip()
         size = len(encoder.tokenizer(prefix+common)["input_ids"]) - encoder.prompt_template_encode_start_idx
-        pieces = []
+        # Wan2GP now groups prompt batches. Older pipelines pass a flat list.
+        batched = bool(prompts) and isinstance(prompts[0], (list, tuple))
+        batches = prompts if batched else [prompts]
+        messages = []
         for part in parts[1:]:
             message = common+" "+part
             if len(encoder.tokenizer(prefix+message)["input_ids"]) > encoder.max_length+encoder.prompt_template_encode_start_idx-suffix:
                 raise ValueError("Shorten the shared or character prompt.")
-            data, valid = encode([message], device, dtype)
+            messages.append(message)
+        if batched:
+            encoded = encode([[message] for message in messages], device, dtype)
+            if encoded is None:
+                return None
+        else:
+            encoded = (encode([message], device, dtype) for message in messages)
+        pieces = []
+        for data, valid in encoded:
             if data is None:
-                return None, None
+                return None if batched else (None, None)
             packed = data[:,valid[0]]
             if not pieces:
                 pieces.append(packed[:,:size])
             pieces.append(packed[:,size:-suffix])
             del data
         route.configure([x.size(1) for x in pieces],suffix)
-        return torch.cat([*pieces,packed[:,-suffix:]],1).expand(len(prompts),-1,-1,-1), None
+        context = torch.cat([*pieces,packed[:,-suffix:]],1)
+        results = [(context.expand(len(batch),-1,-1,-1), None) for batch in batches]
+        return results if batched else results[0]
 
     def prepare_parts(self, context, mask=None, output_len=None):
         data = context.pop() if isinstance(context,list) else context
@@ -599,7 +609,11 @@ def install():
 
 class Regional(WAN2GPPlugin):
     def setup_ui(self):
-        self.add_custom_js(Path(__file__).with_name("editor.js").read_text(encoding="utf-8"))
+        from .characters import character_app
+        self.register_web_app("/krea_regions", lambda: character_app(folder))
+        js = Path(__file__).with_name("editor.js").read_text(encoding="utf-8")
+        manager = Path(__file__).with_name("characters.js").read_text(encoding="utf-8")
+        self.add_custom_js(js.replace("/* CHARACTER_MANAGER */", manager))
         self.register_custom_settings("krea2_raw", list(controls(False)))
         self.register_custom_settings("krea2_turbo", list(controls()))
         install()

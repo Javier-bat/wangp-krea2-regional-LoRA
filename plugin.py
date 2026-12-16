@@ -181,7 +181,7 @@ class Routing:
         self.weights = self.base
         self.text_side = 0
         self.individual = None
-        self.report = {"version":"0.5.1", "adaptive":False, "boost":False, "finish":False}
+        self.report = {"version":"0.5.2", "adaptive":False, "boost":False, "finish":False}
         self.split = LAYOUTS.get(layout)
 
     def configure(self, lengths, suffix=0):
@@ -474,6 +474,8 @@ def protected_callback(model,route,callback,names,stack):
     clean=None
     def estimate(module,inputs,kwargs,velocity):
         nonlocal clean
+        if not route.lengths:
+            route.step+=1
         if pending and route.step in (first,retry) and velocity is not None and "img" in kwargs:
             tokens=kwargs["img"][:,-velocity.shape[1]:]
             patch=model.transformer.config.patch
@@ -482,7 +484,7 @@ def protected_callback(model,route,callback,names,stack):
     stack.callback(model.transformer.register_forward_hook(estimate,with_kwargs=True).remove)
     def run(step,latent,*args,**kwargs):
         nonlocal clean
-        if (latent is not None and route.lengths and pending and route.step in (first,retry)
+        if (latent is not None and pending and route.step in (first,retry)
                 and route.step not in attempted and route.step<route.steps and not model.pipeline._interrupt):
             attempted.add(route.step)
             threshold=route.opts["firstConfidence" if route.step==first else "retryConfidence"]
@@ -498,6 +500,10 @@ def protected_callback(model,route,callback,names,stack):
                 priors=[np.asarray(Image.fromarray(m.view(route.h,route.w).float().cpu().numpy()).resize(image.size))
                         for m in route.base]
                 detected=faces(image,priors,route.opts,info,threshold)
+                if route.report.get("autoComposition") and (info["valid_face_count"] != 2 or
+                        info["ambiguous"] or info.get("conflict") or not all(detected[i] for i in pending)):
+                    info["skipped"]="Need two uniquely assigned faces"
+                    detected=[None,None]
                 boxes=protected.copy()
                 for i in pending:
                     if detected[i] and not (protected[1-i] and duplicate(detected[i],protected[1-i])):
@@ -508,7 +514,11 @@ def protected_callback(model,route,callback,names,stack):
                            for m in face_masks(boxes,*image.size)]
                     weights=[m[-route.h*route.w:] for m in route.weights]
                     corrected=[torch.maximum(m*(1-masks[1-i]),masks[i]) for i,m in enumerate(weights)]
-                    route.update([torch.where(m>corrected[1-i],m,0).to(weights[i]) for i,m in enumerate(corrected)])
+                    spatial=[torch.where(m>corrected[1-i],m,0).to(weights[i]) for i,m in enumerate(corrected)]
+                    if route.lengths:
+                        route.update(spatial)
+                    else:
+                        route.weights=spatial
                     protected[:]=boxes
                     pending.difference_update(i for i,box in enumerate(boxes) if box)
                     info["applied_at_step"]=route.step
@@ -586,7 +596,10 @@ def install():
         modules = dict(self.transformer.named_modules())
         with ExitStack() as stack:
             hooks = stack.enter_context(ExitStack())
-            if parts and not unified and route.mode=="protected" and int(p["batch_size"])==1:
+            auto = unified and route.opts.get("autoComposition") and route.steps >= 4 and p.get("input_frames") is None
+            if auto:
+                route.report["autoComposition"]=True
+            if auto or (parts and not unified and route.mode=="protected" and route.steps>=4 and int(p["batch_size"])==1):
                 p["callback"]=protected_callback(self,route,p["callback"],names,hooks)
             if parts and not unified:
                 separate_context(hooks,self,parts,route)
@@ -645,6 +658,10 @@ def install():
                 vars(route).pop(attr,None)
             if self.base_model_type == "krea2_turbo":
                 result = detail(result,self,original,p,parts,route,layers,modules,names)
+                if result is not None and cfg.get("_k2_ticket"):
+                    from .composition import publish
+                    publish(kwargs["custom_settings"].pop("_k2_ticket"),result,route.opts)
+                    route.report["fastPreview"]=True
             if result is None:
                 return None
             print("[Krea Regions] Summary",json.dumps(route.report),flush=True)
@@ -656,9 +673,19 @@ def install():
 
 
 class Regional(WAN2GPPlugin):
+    def post_ui_setup(self, components):
+        from .composition import bind_preview
+        if not getattr(self,"preview_bound",False) and components.get("tab_id")=="generate":
+            self.preview_bound=True
+            bind_preview(self,components)
+
     def setup_ui(self):
         from .characters import character_app
-        self.register_web_app("/krea_regions", lambda: character_app(folder))
+        from .composition import preview_app, COMPONENTS
+        for key in COMPONENTS:
+            self.request_component(key)
+        self.request_global("get_state_model_type")
+        self.register_web_app("/krea_regions", lambda: preview_app(character_app(folder)))
         js = Path(__file__).with_name("editor.js").read_text(encoding="utf-8")
         manager = Path(__file__).with_name("characters.js").read_text(encoding="utf-8")
         self.add_custom_js(js.replace("/* CHARACTER_MANAGER */", manager))

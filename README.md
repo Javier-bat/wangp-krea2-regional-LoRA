@@ -1,4 +1,4 @@
-# Krea 2 Regional LoRA 0.5.1
+# Krea 2 Regional LoRA 0.5.2
 
 Place two character LoRAs in one scene. [Installation](#installation) · [Prompting guide](#basic-prompting-guide) · [Turbo settings](#generation-method-in-turbo)
 
@@ -33,6 +33,18 @@ A candid photo of two friends at a café, seated side by side, eye-level camera,
 Selecting Unified or clicking **Restore recommended settings** sets text fusion to 1.3, face denoise to 0.45, automatic face assignment and detail multipliers to 1.0. Body refinement and early boost start off. This preserves prompts, character strengths and layout. Turn off **Refine faces individually** for faster sampling. Two extra face passes can roughly double runtime and may change expressions. Detection can skip unclear faces.
 
 **Classic Regional (Legacy)** keeps the original routing and early attention controls. Use this for spatial-only generation with empty character descriptions. Previously saved layouts without a method use Classic. Raw remains spatial only.
+
+## Composition in Turbo
+
+**Auto Composition** is optional in Unified Regional. It checks the predicted clean image halfway through sampling (step 4 of 8) and retries at step 6 if needed. When both faces have unique assignments it protects their local regions during the remaining steps. Ambiguous detections leave the original regions in place. This is independent of final face refinement. See `protection.attempts` in the console. It cannot remove an extra person.
+
+**Fast Preview** is available under Custom boxes on current WanGP versions with shared generation queues. Tested with WanGP 21.33.
+
+1. Set the main prompt, adapters, strengths and resolution. Choose **Preview steps** and click **Generate Fast Preview**. Try 1 for rough silhouettes, 2 for manual placement, 3 for more detail or 4 (default) for clearer faces. WanGP queues only the first request without detail passes. The draft is saved like a normal gallery image. A random seed becomes a fixed seed in the form. Preview steps do not change the final sampling steps or Auto Composition timing.
+2. Draw directly, even if no faces are detected. With exactly two detections you can click **Suggest boxes**. The leftmost detected face goes to slot 1. **Prevent face overlap** splits suggested regions between the faces along their strongest separation axis. Toggle it and suggest again to compare. Manual boxes remain editable. Use **Show detected faces** to check the detector.
+3. Click WanGP **Generate** for the final image. The draft estimates placement. Changing boxes can change the result even at the same seed. Boxes control adapter influence and do not move subjects reliably.
+
+Changing the main prompt, seed, resolution or characters may invalidate the draft. Recheck it after changing any generation settings. **Clear preview** detaches the canvas only. **Reset boxes** returns to equal halves. Neither action cancels the queue or deletes images.
 
 ## Swap and composition presets
 
@@ -117,6 +129,6 @@ The console reports regional pairs, skipped global pairs and active projections 
 
 ## Planned improvements
 
-- Improve face assignment for profiles, hugs and partial occlusion.
-- Explore more characters and scene or outfit references in Krea 2 Edit.
+- **0.6.0 - Multiple LoRAs per character:** add independent adapters and strengths to each character while retaining backward compatibility with existing two-character settings.
+- **0.7.0 - Dynamic characters:** explore three or more characters with stable region identifiers and per-character prompts and adapters.
 

@@ -1,8 +1,164 @@
 ;(() => {
   if (window.kreaRegions03) return;
   window.kreaRegions03 = true;
+  const css=document.createElement("style");
+  css.textContent="#kr-draft-bridge{display:none!important}";
+  (document.querySelector("gradio-app")?.shadowRoot||document.head).append(css);
   const colors = ["#287fe5", "#df7024"];
   /* CHARACTER_MANAGER */
+  function suggestBoxes({faces},prevent){
+    if(faces.length!==2)return null;
+    const centers=faces.map(([x,y,w,h])=>[x+w/2,y+h/2]);
+    const boxes=faces.map(([x,y,w,h])=>[x-.42*w,y-.42*h,x+1.42*w,y+2.35*h]
+      .map(v=>Math.min(1,Math.max(0,v))));
+    if(prevent){
+      const separation=i=>Math.abs(centers[0][i]-centers[1][i])/(faces[0][2+i]+faces[1][2+i]);
+      const axis=separation(1)>separation(0)?1:0;
+      const first=Number(centers[0][axis]>centers[1][axis]);
+      const mid=(centers[0][axis]+centers[1][axis])/2;
+      boxes[first][axis+2]=Math.min(boxes[first][axis+2],mid);
+      boxes[1-first][axis]=Math.max(boxes[1-first][axis],mid);
+    }
+    return boxes.map(box=>box.map(v=>+v.toFixed(4)));
+  }
+  function draftEditor(field,canvas,buttons,get,save,draw){
+    const root=field.getRootNode(), bar=document.createElement("div");
+    bar.style.cssText="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:8px 0";
+    bar.innerHTML='<button type="button">Generate Fast Preview</button><button type="button">Clear preview</button><button type="button">Suggest boxes</button><button type="button">Reset boxes</button><button type="button" role="switch">Prevent face overlap</button><button type="button" role="switch">Show detected faces</button><small role="status" style="width:100%"></small>';
+    canvas.before(bar);
+    const [make,remove,suggest,reset,prevent,show]=bar.querySelectorAll("button");
+    const note=bar.querySelector("small");
+    const label=document.createElement("label"),steps=document.createElement("select");
+    label.textContent="Preview steps ";
+    for(const [n,title] of [[1,"Outline"],[2,"Layout"],[3,"More detail"],[4,"Face detection"]])
+      steps.add(new Option(n+" · "+title,String(n)));
+    steps.style.cssText="padding:6px;border:1px solid var(--border-color-primary,#aaa);border-radius:6px;color:inherit;background:var(--background-fill-secondary)";
+    steps.onchange=()=>{get().previewSteps=Number(steps.value);save()};
+    label.append(steps);
+    bar.prepend(label);
+    for(const b of bar.querySelectorAll("button")){
+      b.style.cssText="padding:6px 9px;cursor:pointer;border-radius:6px;border:1px solid var(--border-color-primary,#aaa);color:inherit";
+      if(b.getAttribute("role")==="switch"){
+        const name=b.textContent;
+        b.setAttribute("aria-label",name);
+        b.onclick=()=>{
+          const on=b.getAttribute("aria-checked")!=="true";
+          b.setAttribute("aria-checked",String(on));
+          b.textContent=name+(on?" ✓ ON":" OFF");
+          if(get())draw();
+        };
+        b.click();
+      }
+    }
+    let data,image,signature,seed,busy=false,serial=0;
+    const seedValue=()=>[...root.querySelectorAll("label")].find(el=>
+      el.textContent.trim()==="Seed (-1 for random)")?.closest(".block")?.querySelector("input[type=range]")?.value;
+    function fingerprint(){
+      const s=get();
+      const prompt=[...root.querySelectorAll("#wangp-prompt-advanced textarea,#wangp-prompt-wizard textarea")].find(t=>t.getClientRects().length);
+      return JSON.stringify([prompt?.value,root.querySelector("#wangp-resolution input")?.value,
+        buttons.map(b=>b.textContent),s.method,s.fusion,s.k2_left_prompt,s.k2_right_prompt,s.framing]);
+    }
+    const stale=()=>signature!==fingerprint()||(seedValue()!=null&&Number(seedValue())!==seed);
+    function status(){
+      if(!get())return;
+      const valid=image&&!stale();
+      make.disabled=busy;
+      steps.disabled=busy;
+      steps.value=String(get().previewSteps??4);
+      suggest.disabled=!valid||data.faces.length!==2;
+      remove.disabled=!image&&!busy;
+      for(const b of [make,suggest,remove])b.style.opacity=b.disabled?".5":"1";
+      if(busy)return;
+      if(!image)return;
+      if(!valid){note.textContent="Settings changed. Generate a new preview to update the canvas.";return}
+      if(data.manual){note.textContent="Seed "+seed+" · Detector unavailable. Draw boxes manually.";return}
+      const s=get(), warnings=[];
+      const owners=new Set();
+      for(const [x,y,w,h] of data.faces){
+        const u=x+w/2,v=y+h/2;
+        const hits=s.boxes.map(([l,t,r,b])=>u>l&&u<r&&v>t&&v<b);
+        if(hits.every(Boolean))warnings.push("Shared face center. Priority goes to "+(s.priority?"right":"left")+".");
+        if(!hits.some(Boolean))warnings.push("Face outside both boxes.");
+        if(hits.some(Boolean)){
+          const owner=hits.every(Boolean)?s.priority:hits.indexOf(true);
+          owners.add(owner);
+          const [l,t,r,b]=s.boxes[owner];
+          if(Math.min(u-l,r-u)<w*.2||Math.min(v-t,b-v)<h*.2)warnings.push("Face close to a boundary.");
+        }
+      }
+      if(data.faces.length!==2)warnings.push("Draw boxes manually. Suggestions need two detected faces.");
+      else if(owners.size!==2)
+        warnings.push("A box has no face center.");
+      note.textContent="Seed "+seed+" · "+data.steps+(data.steps===1?" step":" steps")+" · "+data.faces.length+" faces · "+(warnings.join(" ")||"One face center per box.");
+    }
+    function clear(){
+      serial++;busy=false;data=image=null;
+      note.textContent="First request only · saved in the gallery. Draw manually at 1–2 steps or try 4 for face detection.";
+      if(get()){status();draw()}
+    }
+    clear();
+    remove.onclick=clear;
+    reset.onclick=()=>{get().boxes=[[0,0,.5,1],[.5,0,1,1]];save()};
+    suggest.onclick=()=>{
+      if(!image||stale()||data.faces.length!==2)return;
+      get().boxes=suggestBoxes(data,prevent.getAttribute("aria-checked")==="true");
+      save();
+    };
+    make.onclick=async()=>{
+      const submit=root.querySelector("button#kr-draft-button,#kr-draft-button button");
+      const result=root.querySelector("#kr-draft-result textarea,#kr-draft-result input");
+      if(!submit||!result){note.textContent="Preview unavailable. Use the main form on a recent WanGP version.";return}
+      clear();
+      const id=serial,previous=result.value;
+      signature=fingerprint();busy=true;status();
+      note.textContent="Submitting preview…";
+      submit.click();
+      try{
+        const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+        for(let n=0;n<240&&id===serial&&(!result.value||result.value===previous);n++)await wait(250);
+        if(id!==serial)return;
+        if(!result.value||result.value===previous)throw Error("Check the WanGP queue and form.");
+        const job=JSON.parse(result.value);
+        if(job.error)throw Error(job.error);
+        seed=job.seed;
+        note.textContent="Queued · "+job.steps+(job.steps===1?" step":" steps")+" · seed "+seed+". Clear detaches the preview without cancelling the task.";
+        for(let n=0;n<1800&&id===serial;n++){
+          await wait(1000);
+          if(id!==serial)return;
+          const response=await fetch(new URL("krea_regions/draft/"+job.ticket,document.baseURI),{cache:"no-store"});
+          if(!response.ok)throw Error("Preview unavailable. Check the gallery.");
+          const item=await response.json();
+          if(item.waiting)continue;
+          if(item.error)throw Error(item.error);
+          const bitmap=new Image();
+          bitmap.src="data:image/jpeg;base64,"+item.image;
+          await bitmap.decode();
+          if(id!==serial)return;
+          image=bitmap;data={...item,steps:job.steps??4};
+          return;
+        }
+        throw Error("Preview expired.");
+      }catch(e){if(id===serial)note.textContent=e.message}
+      finally{if(id===serial){busy=false;status();draw()}}
+    };
+    let visible=false;
+    return {clear,loaded:()=>!!image&&visible,tick(){
+      if(!get()||get().layout!=="boxes")return;
+      status();
+      if(visible!==Boolean(image&&!stale()))draw();
+    },paint(ctx,w,h){
+      status();
+      visible=Boolean(image&&!stale());
+      if(!visible)return;
+      ctx.drawImage(image,0,0,w,h);
+      if(show.getAttribute("aria-checked")==="true"){
+        ctx.save();ctx.strokeStyle="#52ffba";ctx.lineWidth=2;ctx.setLineDash([5,3]);
+        for(const [x,y,a,b] of data.faces)ctx.strokeRect(x*w,y*h,a*w,b*h);
+        ctx.restore();
+      }
+    }};
+  }
   let expanded=false;
   function accordion(field,turbo){
     // Keep Gradio's rows in place so its bindings survive model changes.
@@ -63,7 +219,7 @@
     layout.style.width="100%";
     const canvas = panel.querySelector("canvas"), ctx = canvas.getContext("2d");
     const buttons = [...panel.querySelectorAll("button")];
-    let state, last, selected = 0, drag, aspect;
+    let state, last, selected = 0, drag, aspect, draft;
     function save() {
       last = JSON.stringify(state);
       field.value = last;
@@ -121,6 +277,15 @@
       const methodHelp=document.createElement("small");
       title.after(methodHelp);
       methodHelp.textContent="Batch size 1. Individual face refinement improves likeness and takes about 2× as long.";
+      const auto=document.createElement("button");
+      auto.type="button";
+      auto.setAttribute("role","switch");
+      auto.setAttribute("aria-label","Auto Composition");
+      auto.style.cssText="color:inherit;border:1px solid var(--border-color-primary,#aaa);border-radius:7px;padding:9px;cursor:pointer;text-align:left";
+      const autoHelp=document.createElement("small");
+      autoHelp.textContent="Check both faces halfway through sampling and protect their regions. Retry at 75% if needed. No separate draft required.";
+      methodHelp.after(auto,autoHelp);
+      auto.onclick=()=>{state.autoComposition=!state.autoComposition;sync.forEach(fn=>fn());save()};
       function recommend(){
         Object.assign(state,{method:"unified",face:.45,scale:1,fusion:1.3,body:0,boost:0,
           leftScale:1,rightScale:1,leftFace:"auto",rightFace:"auto"});
@@ -136,6 +301,9 @@
         const unified=state.method==="unified";
         method.value=unified?"unified":"classic";
         routing.hidden=unified;
+        auto.hidden=autoHelp.hidden=!unified;
+        auto.textContent="Auto Composition · "+(state.autoComposition?"✓ ON":"OFF");
+        auto.setAttribute("aria-checked",String(!!state.autoComposition));
         restore.hidden=!unified;
         methodHelp.hidden=!unified;
         hint.dataset.promptHelp=unified?"Use both character prompts or [L] and [R] in the main prompt.":classicHint;
@@ -233,9 +401,9 @@
         sync.push(()=>{
           if(key==="fusion")section.hidden=state.method!=="unified";
           if(["firstConfidence","retryConfidence","adapt","shift"].includes(key))
-            row.style.display=state.method==="unified"?"none":"flex";
+            row.style.display=state.method==="unified"&&!(key.endsWith("Confidence")&&state.autoComposition)?"none":"flex";
           if(["leftScale","rightScale","leftFace","rightFace","detector"].includes(key))
-            el.disabled=!state.face&&!state.preview&&state.method==="unified";
+            el.disabled=!state.face&&!state.preview&&!state.autoComposition&&state.method==="unified";
         });
       };
     }
@@ -253,8 +421,8 @@
       spatial("framing","Box framing hints",0,onOff);
       const face=group("Face assignment","Use Output mask overlay to check face numbers from left to right. Multipliers stack with Detail LoRA multiplier.");
       face("detector","Detector","auto",[["auto","OpenCV"],["yolo","YOLOv8 → OpenCV"]]);
-      face("firstConfidence","Face Protected · first confidence",.65,1,.05,.01);
-      face("retryConfidence","Face Protected · retry confidence",.75,1,.05,.01);
+      face("firstConfidence","First confidence",.65,1,.05,.01);
+      face("retryConfidence","Retry confidence",.75,1,.05,.01);
       for(const side of ["left","right"]){
         const label=side==="left"?"Left":"Right";
         face(side+"Face",label+" face","auto",[["auto","Auto"],["first","Face 1"],["second","Face 2"],["skip","Skip"]]);
@@ -270,11 +438,12 @@
       if(state.layout!=="boxes")return;
       const W=canvas.width,H=canvas.height;
       ctx.fillStyle="#192232";ctx.fillRect(0,0,W,H);
+      draft?.paint(ctx,W,H);
       for(const i of [1-selected,selected]){
         const [x,y,r,b]=state.boxes[i].map((v,j)=>v*(j%2?H:W));
         buttons[i].style.borderColor=colors[i];
         buttons[i].style.fontWeight=i===selected?"bold":"normal";
-        ctx.fillStyle=colors[i]+"55";ctx.fillRect(x,y,r-x,b-y);
+        ctx.fillStyle=colors[i]+(draft?.loaded()?"22":"55");ctx.fillRect(x,y,r-x,b-y);
         ctx.strokeStyle=colors[i];ctx.lineWidth=i===selected?4:2;ctx.strokeRect(x,y,r-x,b-y);
         ctx.fillStyle="white";ctx.font="bold 18px sans-serif";ctx.fillText(i+1,x+8,y+23);
         if(i===selected)for(const a of [x,r])for(const c of [y,b])ctx.fillRect(a-5,c-5,10,10);
@@ -321,6 +490,7 @@
       sync.forEach(fn=>fn());
       save();
     });
+    if(turbo)draft=draftEditor(field,canvas,buttons,()=>state,save,draw);
     const presets=document.createElement("details");
     presets.style.cssText="padding:8px 0;border-top:1px solid var(--border-color-primary)";
     presets.innerHTML='<summary style="cursor:pointer;font-weight:600">Composition presets</summary><div style="display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px;margin-top:8px"><select aria-label="Saved composition"></select><button type="button">Load</button><button type="button">Delete</button><input maxlength="60" placeholder="New preset name" aria-label="Composition name" style="grid-column:span 2"><button type="button">Save</button></div><small role="status">Stored in this browser. Characters and resolution stay unchanged.</small>';
@@ -328,7 +498,7 @@
     const [load,remove,store]=presets.querySelectorAll("button");
     for(const el of presets.querySelectorAll("input,button,select"))el.style.cssText+=";min-width:0;padding:7px;border-radius:6px;border:1px solid var(--border-color-primary,#aaa);background:var(--background-fill-secondary);color:inherit";
     const storageKey="krea-regions.compositions.v1."+(turbo?"turbo":"raw");
-    const keys=["layout","boxes","priority","skirt","smooth",...(turbo?["k2_mode","adapt","shift","framing"]:[])];
+    const keys=["layout","boxes","priority","skirt","smooth",...(turbo?["k2_mode","adapt","shift","framing","autoComposition","previewSteps"]:[])];
     function handle(fn){
       return ()=>{
         try{
@@ -372,7 +542,7 @@
     });
     layoutTitle.before(presets);
     const fold=accordion(field,turbo);
-    return {field,panel,turbo,remove(){manager.remove();fold.clear();panel.remove();field.style.display=previous},update(){
+    return {field,panel,turbo,remove(){draft?.clear();manager.remove();fold.clear();panel.remove();field.style.display=previous},update(){
       manager.update();
       fold.update();
       const root=field.getRootNode();
@@ -382,16 +552,17 @@
         const side=i?"Right":"Left";
         const find=key=>labels.find(l=>l.textContent.includes(side+" "+key));
         const name=find("character LoRA")?.querySelector("textarea")?.value?.split("/").pop();
-        const strength=find("strength")?.querySelector("input[type=number]")?.value;
+        const strength=find("strength")?.closest(".block")?.querySelector("input[type=range]")?.value;
         const title=(i+1)+" · "+side+" · "+(name||"Off")+(strength?" × "+strength:"");
         if(btn.textContent!==title)btn.textContent=title;
         btn.title=find("prompt")?.querySelector("textarea")?.value||title;
         btn.style.overflowWrap="anywhere";
       });
       const ratio=res?+res[1]/+res[2]:1;
+      draft?.tick();
       if(last===field.value && aspect===ratio)return;
       aspect=ratio;
-      canvas.width=Math.round(360*Math.min(1,ratio));canvas.height=Math.round(360*Math.min(1,1/ratio));
+      canvas.width=Math.round(540*Math.min(1,ratio));canvas.height=Math.round(540*Math.min(1,1/ratio));
       last=field.value;
       state={boxes:[[0,0,.5,1],[.5,0,1,1]],priority:0,...(last.startsWith("{")?JSON.parse(last):{layout:last||"hug"})};
       layout.value=state.layout;priority.value=state.priority;

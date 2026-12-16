@@ -27,7 +27,7 @@ def controls(turbo=True):
         yield dict(id="k2_"+side+"_strength", name=label, label=label,
                    type="float", min=0, max=2, inc=.05, default=1.0)
     yield dict(id="k2_layout", name="Regional layout", label="Krea regions · "+("Turbo" if turbo else "Raw"),
-               type="text", default="hug")
+               type="text", default=json.dumps(dict(layout="hug",method="unified",face=.45,scale=1.,fusion=1.3)) if turbo else "hug")
 
 
 def masks(h, w, layout, device, dtype):
@@ -92,6 +92,33 @@ def split_prompt(prompt, cfg):
     return [prompt.strip(), *[t.strip() for t in fields]]
 
 
+def unified_edges(encoder, parts):
+    ids = [encoder.tokenizer(encoder.prompt_template_encode_prefix+" ".join(parts[:i]))["input_ids"]
+           for i in (1,2,3)]
+    if any(ids[-1][:len(x)] != x for x in ids):
+        raise ValueError("Separate the scene and character descriptions with punctuation.")
+    edges = [len(x)-encoder.prompt_template_encode_start_idx for x in ids]
+    if edges[-1]+encoder.prompt_template_encode_suffix_start_idx > encoder.max_length:
+        raise ValueError("Shorten the combined scene and character prompts.")
+    return edges
+
+
+def fusion_hook(target, branches, edges, strengths, fusion):
+    import torch.nn.functional as F
+    layerwise = ".layerwise_blocks." in target
+    def project(module, inputs, output):
+        x = inputs[0]
+        if x.ndim != 3 or x.shape[0 if layerwise else 1] < edges[-1]:
+            raise ValueError("Unexpected Krea 2 text shape for Unified Regional.")
+        for side,(a,b,w) in branches:
+            tokens = slice(edges[side], edges[side+1])
+            # Layerwise blocks flatten batch and token dimensions.
+            region = tokens if layerwise else (slice(None),tokens)
+            output[region].add_(F.linear(F.linear(x[region],a.to(x)),b.to(x)),
+                                alpha=w*fusion/strengths[side])
+    return project
+
+
 class BiasUnavailable(Exception):
     pass
 
@@ -154,7 +181,7 @@ class Routing:
         self.weights = self.base
         self.text_side = 0
         self.individual = None
-        self.report = {"version":"0.5.0.1", "adaptive":False, "boost":False, "finish":False}
+        self.report = {"version":"0.5.1", "adaptive":False, "boost":False, "finish":False}
         self.split = LAYOUTS.get(layout)
 
     def configure(self, lengths, suffix=0):
@@ -540,12 +567,28 @@ def install():
                 framing="distant full figure" if b-t<.45 else "medium distance" if b-t<.76 else "foreground"
                 parts[i+1]+=f" Positioned at the {horizontal}, {framing}."
             route.report["framing"]=True
+        unified = self.base_model_type=="krea2_turbo" and route.opts.get("method")=="unified"
+        if unified:
+            if not parts:
+                raise ValueError("Unified Regional needs both character prompts or [L] and [R]. Use Classic for spatial-only LoRAs.")
+            if int(p["batch_size"])!=1:
+                raise ValueError("Unified Regional requires batch size 1. Queue multiple prompts instead.")
+            edges = unified_edges(self.pipeline.encoder,parts)
+            fusion = float(route.opts.get("fusion",1.3))
+            if not 0 <= fusion <= 3:
+                raise ValueError("Text Fusion Strength must be between 0 and 3.")
+            strengths = [float(cfg.get("k2_"+side+"_strength",1)) for side in ("left","right")]
+            p["input_prompt"]=" ".join(parts)
+            route.opts["boost"]=0
+        route.report["method"]="unified" if unified else "classic"
+        if unified:
+            route.report.update(fusion=fusion,token_edges=edges)
         modules = dict(self.transformer.named_modules())
         with ExitStack() as stack:
             hooks = stack.enter_context(ExitStack())
-            if parts and route.mode=="protected" and int(p["batch_size"])==1:
+            if parts and not unified and route.mode=="protected" and int(p["batch_size"])==1:
                 p["callback"]=protected_callback(self,route,p["callback"],names,hooks)
-            if parts:
+            if parts and not unified:
                 separate_context(hooks,self,parts,route)
                 if route.mode == "finish":
                     individual_finish(hooks,self.transformer,route)
@@ -576,18 +619,23 @@ def install():
                 del pairs, pair
                 print(f"[Krea Regions] Staged {size/2**20:.0f} MiB once on GPU.",flush=True)
             for target,branches in layers.items():
-                handle = modules[target].register_forward_hook(route.hook(branches,target.startswith("txtfusion.")))
+                text_layer=target.startswith("txtfusion.")
+                fn=(fusion_hook(target,branches,edges,strengths,fusion) if unified and text_layer
+                    else route.hook(branches,text_layer))
+                handle = modules[target].register_forward_hook(fn)
                 hooks.callback(handle.remove)
             blocks = list(enumerate(self.transformer.blocks))
             if parts:
                 blocks.extend((-1,b) for b in self.transformer.txtfusion.layerwise_blocks)
                 blocks.extend((-1,b) for b in self.transformer.txtfusion.refiner_blocks)
-            print(f"[Krea Regions] {len(layers)} projections active, mode {route.mode if parts else 'spatial only'}", flush=True)
+            active_mode="Unified Regional" if unified else route.mode if parts else "spatial only"
+            print(f"[Krea Regions] {len(layers)} projections active, mode {active_mode}", flush=True)
             for index,block in blocks:
                 for module,method in ((block.attn,attention),(block.mlp,mlp)):
                     module._routing = route,index
-                    hooks.callback(delattr,module,"_routing")
-                    bind(hooks,module,method)
+                    lifetime=stack if unified and index<0 else hooks
+                    lifetime.callback(delattr,module,"_routing")
+                    bind(lifetime,module,method)
             result = original(*params.args,**params.kwargs)
             hooks.close()
             if result is None:

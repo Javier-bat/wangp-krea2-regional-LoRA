@@ -104,6 +104,43 @@
       const hint=document.createElement("small");
       hint.textContent="Keep the scene in the main prompt. Fill both character prompts or leave both blank for spatial LoRAs only.";
       hint.className="kr-hint"; panel.prepend(hint,routing);
+      const method=document.createElement("select");
+      method.style.cssText="display:block;width:100%;margin-top:5px";
+      method.add(new Option("Unified Regional (Recommended)","unified"));
+      method.add(new Option("Classic Regional (Legacy)","classic"));
+      const title=document.createElement("label");
+      title.textContent="Generation method";
+      title.append(method);
+      const restore=document.createElement("button");
+      restore.type="button";
+      restore.textContent="Restore recommended settings";
+      restore.style.cssText="justify-self:start;color:inherit;border:1px solid var(--border-color-primary,#aaa);border-radius:6px;padding:6px 10px;cursor:pointer";
+      hint.after(restore);
+      panel.prepend(title);
+      const classicHint=hint.textContent;
+      const methodHelp=document.createElement("small");
+      title.after(methodHelp);
+      methodHelp.textContent="Batch size 1. Individual face refinement improves likeness and takes about 2× as long.";
+      function recommend(){
+        Object.assign(state,{method:"unified",face:.45,scale:1,fusion:1.3,body:0,boost:0,
+          leftScale:1,rightScale:1,leftFace:"auto",rightFace:"auto"});
+        sync.forEach(fn=>fn());save();
+      }
+      restore.onclick=recommend;
+      method.onchange=()=>{
+        if(method.value==="unified")return recommend();
+        state.method="classic";
+        sync.forEach(fn=>fn());save();
+      };
+      sync.push(()=>{
+        const unified=state.method==="unified";
+        method.value=unified?"unified":"classic";
+        routing.hidden=unified;
+        restore.hidden=!unified;
+        methodHelp.hidden=!unified;
+        hint.dataset.promptHelp=unified?"Use both character prompts or [L] and [R] in the main prompt.":classicHint;
+        hint.textContent=hint.dataset.promptHelp;
+      });
       for (const [key,title,value,max] of [["boost","Early attention boost",0.5,3],["body","Body denoise",0.3,1],["face","Face denoise",0.4,1],["scale","Detail LoRA multiplier",0.7,2],["preview","Output mask overlay",0,0]]) {
         const row = document.createElement("div");
         const toggle = key !== "scale";
@@ -124,7 +161,7 @@
           header.onclick=()=>{
             const active=!state[key];
             state[key]=max ? (active ? Number(slider.value) : 0) : active;
-            refresh(); save();
+            sync.forEach(fn=>fn()); save();
           };
         }
         header.append(label,output);
@@ -135,9 +172,17 @@
           Object.assign(slider,{type:"range",min:"0.05",step:"0.05",max:String(max)});
           slider.setAttribute("aria-label",title+" value");
           slider.style.width="100%";
-          slider.oninput=()=>{state[key]=Number(slider.value);refresh();save()};
+          slider.oninput=()=>{state[key]=Number(slider.value);sync.forEach(fn=>fn());save()};
         }
         function refresh(){
+          const unified=state.method==="unified";
+          row.hidden=unified && key==="boost";
+          if(key==="face"){
+            label.textContent=unified?"Refine faces individually":"Face denoise";
+            header.setAttribute("aria-label",label.textContent);
+            slider.setAttribute("aria-label","Face denoise");
+          }
+          slider.disabled=key==="scale" ? !state.face&&!state.body : !state[key];
           const v=state[key] ?? (key==="scale"?value:0);
           if(toggle){
             header.setAttribute("aria-checked",String(!!v));
@@ -149,7 +194,7 @@
             slider.dataset.ready="1";
             if(v && !slider.parentNode) row.append(slider);
             if(!v) slider.remove();
-            output.textContent=v ? Number(v).toFixed(2) : "";
+            output.textContent=v ? (key==="face"&&unified?"Denoise ":"")+Number(v).toFixed(2) : "";
           }
         }
         sync.push(refresh);
@@ -185,9 +230,20 @@
         sync.push(()=>{el.value=state[key]??initial});
         row.append(name,el);
         section.append(row);
+        sync.push(()=>{
+          if(key==="fusion")section.hidden=state.method!=="unified";
+          if(["firstConfidence","retryConfidence","adapt","shift"].includes(key))
+            row.style.display=state.method==="unified"?"none":"flex";
+          if(["leftScale","rightScale","leftFace","rightFace","detector"].includes(key))
+            el.disabled=!state.face&&!state.preview&&state.method==="unified";
+        });
       };
     }
     const onOff=[[0,"Off"],[1,"On"]];
+    if(turbo){
+      const advanced=group("Advanced settings","Text fusion affects each character’s description independently of spatial LoRA strength. Recommended: 1.3.");
+      advanced("fusion","Text Fusion Strength",1.3,3,0,.05);
+    }
     const spatial=group("Region boundaries","Extension applies to custom boxes. Shift and strength apply to Adaptive Safe and Face Protected presets. 0.04 = 4% of image width.");
     spatial("skirt","Voronoi extension",0,.5,0,.01);
     spatial("smooth","Edge softness",.065,.2,0,.005);
@@ -259,7 +315,62 @@
         sync.forEach(fn=>fn());
         save();
       }
+    },()=>{
+      [state.k2_left_prompt,state.k2_right_prompt]=[state.k2_right_prompt,state.k2_left_prompt];
+      [state.leftScale,state.rightScale]=[state.rightScale,state.leftScale];
+      sync.forEach(fn=>fn());
+      save();
     });
+    const presets=document.createElement("details");
+    presets.style.cssText="padding:8px 0;border-top:1px solid var(--border-color-primary)";
+    presets.innerHTML='<summary style="cursor:pointer;font-weight:600">Composition presets</summary><div style="display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px;margin-top:8px"><select aria-label="Saved composition"></select><button type="button">Load</button><button type="button">Delete</button><input maxlength="60" placeholder="New preset name" aria-label="Composition name" style="grid-column:span 2"><button type="button">Save</button></div><small role="status">Stored in this browser. Characters and resolution stay unchanged.</small>';
+    const picker=presets.querySelector("select"),name=presets.querySelector("input"),note=presets.querySelector("small");
+    const [load,remove,store]=presets.querySelectorAll("button");
+    for(const el of presets.querySelectorAll("input,button,select"))el.style.cssText+=";min-width:0;padding:7px;border-radius:6px;border:1px solid var(--border-color-primary,#aaa);background:var(--background-fill-secondary);color:inherit";
+    const storageKey="krea-regions.compositions.v1."+(turbo?"turbo":"raw");
+    const keys=["layout","boxes","priority","skirt","smooth",...(turbo?["k2_mode","adapt","shift","framing"]:[])];
+    function handle(fn){
+      return ()=>{
+        try{
+          const items=new Map(JSON.parse(localStorage.getItem(storageKey)||"[]"));
+          const selected=fn(items)||picker.value;
+          picker.replaceChildren();
+          for(const [key,item] of items)picker.add(new Option(key+" · "+item.ratio,key));
+          if(items.has(selected))picker.value=selected;
+          load.disabled=remove.disabled=!items.size;
+        }catch(e){note.textContent="Preset unavailable. "+e.message}
+      };
+    }
+    const list=handle(()=>{});
+    presets.ontoggle=list;
+    store.onclick=handle(items=>{
+      const key=name.value.trim();
+      if(!key)throw Error("Enter a preset name.");
+      if(items.has(key)&&!confirm("Replace this composition?"))return;
+      const data=Object.fromEntries(keys.map(k=>[k,state[k]]));
+      items.set(key,{data,ratio:(aspect||1).toFixed(3)});
+      localStorage.setItem(storageKey,JSON.stringify([...items]));
+      name.value="";
+      note.textContent="Saved in this browser.";
+      return key;
+    });
+    load.onclick=handle(items=>{
+      const item=items.get(picker.value);
+      if(!item)throw Error("Select a preset.");
+      for(const key of keys)state[key]=item.data[key];
+      layout.value=state.layout;
+      priority.value=state.priority;
+      sync.forEach(fn=>fn());
+      save();
+      note.textContent=Math.abs(Number(item.ratio)-aspect)>.01?"Loaded. Output aspect ratio differs. Check the boxes.":"Composition loaded.";
+    });
+    remove.onclick=handle(items=>{
+      if(!confirm("Delete this composition?"))return;
+      items.delete(picker.value);
+      localStorage.setItem(storageKey,JSON.stringify([...items]));
+      note.textContent="Deleted.";
+    });
+    layoutTitle.before(presets);
     const fold=accordion(field,turbo);
     return {field,panel,turbo,remove(){manager.remove();fold.clear();panel.remove();field.style.display=previous},update(){
       manager.update();

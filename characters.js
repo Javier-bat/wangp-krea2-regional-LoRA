@@ -44,7 +44,20 @@ function applyToUnits(text,units,side,word){
   return result;
 }
 
-function characterManager(field, panel, turbo, prompts, insertTrigger) {
+function swapSections(text,units){
+  // Work backwards so offsets in previous requests remain valid.
+  for(const {tags,end} of [...units].reverse()){
+    if(!tags.length)continue;
+    const a=tags[0].pos+3,b=tags[1].pos;
+    const left=text.slice(a,b),right=text.slice(b+3,end);
+    const l=left.trim(),r=right.trim();
+    if(!l||!r)throw Error("Fill both marked sections before swapping.");
+    text=text.slice(0,a)+left.replace(l,()=>r)+"[R]"+right.replace(r,()=>l)+text.slice(end);
+  }
+  return text;
+}
+
+function characterManager(field, panel, turbo, prompts, insertTrigger, swapFields) {
   const root=field.getRootNode(), cards=[];
   let files=[], active=true;
   const bar=document.createElement("div"), status=document.createElement("small");
@@ -86,12 +99,52 @@ function characterManager(field, panel, turbo, prompts, insertTrigger) {
   function mode(){
     const input=[...root.querySelectorAll("#wangp-prompt-advanced textarea,#wangp-prompt-wizard textarea")].find(t=>t.getClientRects().length);
     const text=input?.value||"";
-    const selector=[...root.querySelectorAll("input[role=combobox], .dropdown input")].find(el=>
-      /^(Each new (line|paragraph)|All the lines are part)/i.test(el.value));
+    const choices=[...root.querySelectorAll("input")].filter(el=>
+      /^(Each new (line|paragraph)|All the lines are part)/i.test(el.value)
+      && el.closest(".block")?.textContent.includes("How to Process each Line"));
+    const selector=choices.find(el=>el.getClientRects().length)||choices.find(el=>
+      el.closest('[role="tabpanel"]')===input?.closest('[role="tabpanel"]'));
     const choice=selector?.value||"";
+    if(!choice&&promptUnits(text,"PG").bad&&!promptUnits(text,"G").bad)
+      return {input,text,...promptUnits(text,"G")};
     const kind=/^All the lines/i.test(choice)?"FG":/^Each new line/i.test(choice)?"G":"PG";
     return {input,text,...promptUnits(text,kind)};
   }
+  const swap=document.createElement("button");
+  swap.type="button";
+  swap.textContent="⇄ Swap characters";
+  swap.title="Swap adapters, strengths and character descriptions. Keep boxes in place.";
+  swap.style.cursor="pointer";
+  bar.append(swap);
+  const feedback=document.createElement("small");
+  feedback.setAttribute("role","status");
+  bar.after(feedback);
+  feedback.hidden=true;
+  function sliderFor(side){
+    const label=[...scope.querySelectorAll("label")].find(l=>l.textContent.trim()===side+" strength");
+    return label?.closest(".block")?.querySelector("input[type=range]");
+  }
+  swap.onclick=()=>{
+    feedback.hidden=false;
+    try{
+      const {input,text,marked,bad,units}=mode();
+      if(turbo&&!input)throw Error("Main prompt unavailable.");
+      if(turbo&&bad)throw Error(bad);
+      const updated=turbo&&marked?swapSections(text,units):text;
+      const pair=["Left","Right"].map(side=>cards.find(c=>c.side===side));
+      const values=pair.map(c=>{
+        if(!c||!sliderFor(c.side))throw Error("Character controls unavailable.");
+        return c.snapshot();
+      });
+      pair.forEach((card,i)=>card.restore(values[1-i]));
+      if(updated!==text){
+        input.value=updated;
+        input.dispatchEvent(new Event("input",{bubbles:true}));
+      }
+      swapFields();
+      feedback.textContent=turbo?"Swapped characters · "+units.filter(u=>u.tags.length).length+" marked requests. Boxes unchanged.":"Swapped adapters and strengths. Check triggers in the Raw prompt.";
+    }catch(e){feedback.textContent=e.message}
+  };
   function applyWord(side,word){
     const {input,text,marked,bad,units}=mode();
     if(!input)return "Main prompt unavailable.";
@@ -155,6 +208,26 @@ function characterManager(field, panel, turbo, prompts, insertTrigger) {
     grid.append(box);
     let serial=0,dirty=false;
     const card={slot,select,box,remove(){serial++;row.classList.remove("kr-native");if(prompt)prompts.append(prompt);box.remove();slot.style.display=old}};
+    card.side=side;
+    card.snapshot=()=>({name:slot.value||"Off",strength:sliderFor(side).value,
+      word:trigger.value,power:power.value,source:info.textContent,dirty,
+      pending:trigger.disabled&&slot.value!=="Off"});
+    card.restore=value=>{
+      serial++;
+      card.name=slot.value=value.name;
+      slot.dispatchEvent(new Event("input",{bubbles:true}));
+      fill(card);
+      const slider=sliderFor(side);
+      slider.value=value.strength;
+      for(const type of ["input","change"])slider.dispatchEvent(new Event(type,{bubbles:true}));
+      trigger.value=value.word;
+      power.value=value.power;
+      info.textContent=value.source;
+      dirty=value.dirty;
+      box.classList.toggle("kr-off",value.name==="Off");
+      lock(value.name==="Off");
+      if(value.pending)card.load();
+    };
     function display(data){
       trigger.value=data.trigger||"";
       power.value=data.strength||"";
@@ -212,7 +285,7 @@ function characterManager(field, panel, turbo, prompts, insertTrigger) {
     if(turbo){
       const {marked,bad}=mode();
       grid.classList.toggle("kr-marked",!!(marked||bad));
-      const note=bad?bad:marked?"Main prompt · Apply updates each marked request. Separate prompts are paused.":"Use both character prompts or leave both blank for spatial LoRAs only.";
+      const note=bad?bad:marked?"Main prompt · Apply updates each marked request. Separate prompts are paused.":hint.dataset.promptHelp;
       if(hint.textContent!==note)hint.textContent=note;
     }
     for(const card of [...cards]){

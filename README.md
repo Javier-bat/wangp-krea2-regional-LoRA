@@ -1,8 +1,44 @@
-# Krea 2 Regional LoRA 0.5.0.1
+# Krea 2 Regional LoRA 0.5.1
 
-## Queued prompts
+Place two character LoRAs in one scene. [Installation](#installation) · [Prompting guide](#basic-prompting-guide) · [Turbo settings](#generation-method-in-turbo)
 
-For paragraph queues, separate requests with a blank line. Each regional request needs its own scene and one ordered pair of [L] and [R] markers. Apply updates the selected side in every marked request, skips existing triggers and leaves unmarked requests untouched. An invalid pair blocks the entire edit and identifies the request.
+## Basic prompting guide
+
+Start with **Krea 2 Turbo → Unified Regional (Recommended)** and batch size 1. Pick a different LoRA for each side. Load each only once, in its character card. Check the trigger and use the strength that worked for that LoRA in a solo portrait.
+
+Describe the shared scene once. Give each character a position, their exact trigger, clothing and an action. Replace `triggerA` and `triggerB` with your own triggers.
+
+| Field | Example |
+|---|---|
+| Main prompt | A waist-up photo of two friends sharing a side hug in a garden, both facing the camera, soft afternoon light. |
+| Left prompt | On the left, triggerA wears a white sweater and smiles at the camera. |
+| Right prompt | On the right, triggerB wears a black denim jacket and rests a hand on the friend's shoulder. |
+| Regional layout | Hug |
+
+**One-field alternative.** Paste this into the main prompt. The markers override the two character fields. Removing the markers restores those fields.
+
+```text
+A candid photo of two friends at a café, seated side by side, eye-level camera, warm window light. [L] On the left, triggerA wears a green shirt and holds a cup. [R] On the right, triggerB wears a navy jacket and smiles.
+```
+
+- **Extra person?** Mention the pair once in the shared scene. Remove repeated subject counts such as “one woman” and “single woman” from the character descriptions. Keep the same seed while testing. Boxes guide placement but cannot guarantee a head count.
+- **Weak likeness?** Check each trigger, remove conflicting hair or eye descriptions and keep both faces visible. Leave individual face refinement on and output mask overlay off. Check `face_left` and `face_right` in the console summary to see whether each pass ran.
+- **Multiple requests?** In paragraph queue mode, include a full scene and one ordered `[L]` and `[R]` pair per paragraph, separated by a blank line.
+- **Raw** uses the main prompt and spatial LoRAs only. Use Turbo for separate character prompts and face refinement.
+
+## Generation method in Turbo
+
+**Unified Regional (Recommended)** encodes one scene and applies each character's text LoRA to its own description. Use both character fields or write `scene [L] left [R] right` in each request. Use batch size 1. Spatial strength still comes from each character card. Advanced settings → Text Fusion Strength controls the text projections independently.
+
+Selecting Unified or clicking **Restore recommended settings** sets text fusion to 1.3, face denoise to 0.45, automatic face assignment and detail multipliers to 1.0. Body refinement and early boost start off. This preserves prompts, character strengths and layout. Turn off **Refine faces individually** for faster sampling. Two extra face passes can roughly double runtime and may change expressions. Detection can skip unclear faces.
+
+**Classic Regional (Legacy)** keeps the original routing and early attention controls. Use this for spatial-only generation with empty character descriptions. Previously saved layouts without a method use Classic. Raw remains spatial only.
+
+## Swap and composition presets
+
+Swap characters exchanges adapters, strengths, face multipliers and separate descriptions while keeping boxes in place. Turbo also swaps each marked request in the main prompt. Check explicit words like left and right after swapping. Raw keeps the shared prompt unchanged.
+
+Composition presets save layout, overlap priority, boundaries and routing in this browser, separately for each server address and model mode. Loading keeps the current characters, prompts and resolution.
 
 ## Character management
 
@@ -12,7 +48,7 @@ Apply uses the selected strength and prepends the trigger to the Turbo character
 
 Turbo now uses five native settings. Both character prompts and identity separation are stored inside the regional editor. Older queue/API requests with separate prompt fields are accepted. When reloading older images through the form, check both prompts and the separation mode before generating.
 
-## New in 0.4
+## Detection and diagnostics
 
 Version 0.4.1 uses the transformer's clean image estimate (`x0`) for intermediate face detection. This reuses the current prediction without another transformer pass. Look for `"source": "x0"` and `applied_at_step` in the protection report. Final overlay rectangles alone do not confirm that protection ran during sampling.
 
@@ -45,19 +81,7 @@ Watch the Wan2GP progress line during refinement. The console summary and the `k
 
 Restart WanGP and select Krea 2 Turbo in the generation form. No separate tab is required. Select two adapters in Left character LoRA and Right character LoRA. Leave both Off for normal inference. Do not also load them globally. Disable NAG, prompt rewriting, compilation and CUDA graph capture. Use batch size 1.
 
-## Example
-
-| Field | Value |
-|---|---|
-| Main prompt | A single candid photo of exactly two adult friends in a side hug, both looking at the camera, waist-up, soft daylight in a garden. |
-| Left prompt | On the left, triggerA wearing a white cotton sweater. |
-| Right prompt | On the right, triggerB wearing a black denim jacket. |
-| Krea regions | Hug |
-| Identity separation | Adaptive |
-
-The shared prompt sets the composition, lighting and location. Each character field should describe one person and include the trigger. Use the same framing on both sides. Alternatively write `scene [L] left [R] right` in the main prompt to override both character fields. Apply targets the corresponding marked section. Removing the markers restores the separate fields. Without either form of regional text only spatial image adapters are applied. Raw supports spatial mode only. Edit models are excluded.
-
-## Modes
+## Classic Regional modes
 
 - Fixed regions uses the selected layout. Hug reduces lower-body influence to leave room for crossed arms.
 - Adaptive adjusts the boundary of a preset once after two steps using sampled query/key similarities. Overlap, extra people and mixing remain possible.
@@ -69,15 +93,15 @@ Select Custom boxes to place people above or below each other or at different di
 
 ## Optional Turbo controls
 
-Start with all extra passes off. Enable one at a time and compare at the same seed.
+Change one setting at a time and compare at the same seed.
 
 | Control | Effect |
 |---|---|
-| Early attention boost | Adds a fading bias toward the matching character text during the first half of sampling. Requires both character prompts and efficient SDPA with attention bias support. |
+| Early attention boost (Classic) | Adds a fading bias toward the matching character text during the first half of sampling. Requires both character prompts and efficient SDPA with attention bias support. |
 | Output mask overlay | Replaces the output with a tinted view of regional influence. Skips detail passes. Switch off for the final image. |
 | Body denoise | Reprocesses each whole region, including any background or faces inside it. Start at 0.30. |
-| Face denoise | After body refinement, looks for one unambiguous frontal face per region. Start at 0.40. Profiles, occlusions and ambiguous matches may be skipped. |
-| Detail LoRA multiplier | Scales the active regional adapter during crop passes only. Starts at 0.70. |
+| Face denoise | After body refinement, looks for one unambiguous frontal face per region. Unified starts at 0.45. Profiles, occlusions and ambiguous matches may be skipped. |
+| Detail LoRA multiplier | Scales the active regional adapter during crop passes only. Unified uses 1.0 by default. Classic defaults to 0.70. |
 
 Detail passes use the same Turbo model and masked image conditioning. Each crop runs separately with a budget of 768 × 768 pixels. Global LoRAs remain active. A failed detail operation returns the original generation. Check the console for skipped faces and errors. These passes can change expression or clothing and increase runtime. The default strengths are starting points, not calibrated recommendations.
 

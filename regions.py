@@ -117,11 +117,10 @@ def faces(image, masks, opts, report, threshold=None):
         for m,anchor in zip(masks,anchors):
             dist = math.hypot((x+w/2-anchor[0])/image.width,(y+h/2-anchor[1])/image.height) if anchor else 2
             scores.append(float(.65*m[y:y+h,x:x+w].mean()+.35*m[y+h//2,x+w//2]+.2*max(0,1-dist)))
-        if intermediate and max(scores)<.35:
-            report["rejected"].append({"index":idx,"reason":"weak region match"})
-            continue
         candidates.append((int(x),int(y),int(w),int(h),scores,confidence[idx] if confidence else None))
-    if intermediate:
+    custom = opts.get("layout") == "boxes"
+    if intermediate or custom:
+        report.setdefault("rejected", [])
         kept=[]
         for candidate in sorted(candidates,key=lambda c:c[5] or 0,reverse=True):
             if any(duplicate(candidate,other) for other in kept):
@@ -129,6 +128,14 @@ def faces(image, masks, opts, report, threshold=None):
             else:
                 kept.append(candidate)
         candidates=kept
+    # Count distinct faces before filtering by region or choosing a pair.
+    report["valid_face_count"]=len(candidates)
+    report["ambiguous"]=len(candidates)>2
+    if intermediate:
+        for candidate in candidates:
+            if max(candidate[4])<.35:
+                report["rejected"].append({"box":candidate[:4],"reason":"weak region match"})
+        candidates=[c for c in candidates if max(c[4])>=.35]
     candidates.sort(key=lambda c:c[0]+c[2]/2)
     report["detections"]=candidates
     result=[None,None]
@@ -142,6 +149,8 @@ def faces(image, masks, opts, report, threshold=None):
                 result[side]=candidates[index][:4]
             continue
         eligible=[c for c in candidates if c[4][side]>.28 and c[4][side]-c[4][1-side]>.10]
+        if len(eligible)>1:
+            report["ambiguous"]=True
         if len(eligible)==1:
             result[side]=eligible[0][:4]
     if result[0] and result[0]==result[1]:

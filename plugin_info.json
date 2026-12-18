@@ -1,7 +1,7 @@
 {
   "name": "Krea 2 Regional LoRA",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "url": "https://github.com/Javier-bat/wangp-krea2-regional-LoRA.git",
   "type": ["app"],
-  "description": "Use two character LoRAs in a single Krea 2 scene. Draw regions in Raw or Turbo. Turbo adds Fast Preview, Auto Composition, separate prompts and optional face and body refinement."
+  "description": "Use multiple independently weighted LoRAs for each of two characters in Krea 2. Draw regions in Raw or Turbo; Turbo adds Fast Preview, Auto Composition, separate prompts and optional face and body refinement."
 }

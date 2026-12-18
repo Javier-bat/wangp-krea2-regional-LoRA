@@ -224,6 +224,8 @@ def detail(result, model, generate, p, parts, route, layers, modules, names):
         if callable(notify):
             notify("Krea Regions · "+message)
     report["detail"] = passes = {}
+    face_sides = {branch[0] for branches in layers.values() for branch in branches
+                  if len(branch) == 2 or branch[2]}
     for kind in ("body","face"):
         for i,side in enumerate(("left","right")):
             passes[kind+"_"+side] = "disabled" if not opts[kind] else (
@@ -308,6 +310,9 @@ def detail(result, model, generate, p, parts, route, layers, modules, names):
                         return None
                     if names[i] in (None,"Off",""):
                         continue
+                    if kind=="face" and i not in face_sides:
+                        passes[key] = "no face adapters enabled"
+                        continue
                     if kind=="body" and not m.any():
                         passes[key] = "empty mask"
                         continue
@@ -355,10 +360,15 @@ def detail(result, model, generate, p, parts, route, layers, modules, names):
                     status(f"{key} · {size[0]}×{size[1]} · {free:.2f} GiB RAM free")
                     with ExitStack() as stack:
                         for target,branches in layers.items():
-                            for side,pair in branches:
-                                if side==i:
+                            for branch in branches:
+                                side,pair,*flags=branch
+                                face_enabled=flags[0] if flags else True
+                                if side==i and (kind!="face" or face_enabled):
                                     stack.callback(modules[target].register_forward_hook(hook(*pair)).remove)
-                        out = generate(model,seed=p["seed"],input_prompt=parts[0]+" "+parts[i+1] if parts else p["input_prompt"],
+                        prompt = parts[0]+" "+parts[i+1] if parts else p["input_prompt"]
+                        if kind=="face" and opts.get("_faceWords"):
+                            prompt = opts["_faceWords"][i]+", one person, natural facial detail, matching the original expression and lighting"
+                        out = generate(model,seed=p["seed"],input_prompt=prompt,
                                        width=size[0],height=size[1],sampling_steps=p["sampling_steps"],
                                        input_frames=crop.resize(size,Image.Resampling.LANCZOS),
                                        input_masks=alpha.resize(size).point(lambda v: 255 if v else 0),

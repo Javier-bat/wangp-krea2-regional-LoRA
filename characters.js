@@ -57,9 +57,24 @@ function swapSections(text,units){
   return text;
 }
 
-function characterManager(field, panel, turbo, prompts, insertTrigger, swapFields) {
+function characterManager(field, panel, turbo, prompts, insertTrigger, swapFields, getState, commit) {
   const root=field.getRootNode(), cards=[];
+  const maxAdapters=4;
   let files=[], active=true;
+  function readExtras(side){
+    const stacks=getState()?.adapters;
+    const value=stacks?.[side]??stacks?.[side.toLowerCase()];
+    return Array.isArray(value)?value.map(item=>({...item})):[];
+  }
+  function writeExtras(side,entries){
+    const state=getState();
+    state.adapters={...state.adapters,[side.toLowerCase()]:entries};
+    delete state.adapters[side];
+    commit();
+  }
+  const enabled=item=>item.name&&item.name!=="Off"&&Number(item.strength)!==0;
+  const extraLimit=card=>maxAdapters-Number(!!card.slot.value&&card.slot.value!=="Off");
+  function newId(){return globalThis.crypto?.randomUUID?.()||("stack-"+Date.now()+"-"+Math.random().toString(36).slice(2))}
   const bar=document.createElement("div"), status=document.createElement("small");
   const refresh=document.createElement("button");
   refresh.type="button";
@@ -76,9 +91,9 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
 .kr-bar{display:flex;justify-content:space-between;align-items:center}
 .kr-bar button,.kr-card button{font:600 13px system-ui!important;cursor:pointer}
 .kr-bar button{color:var(--link-text-color,#387bcc)}
-.kr-grid{display:grid;gap:10px;grid-template-columns:minmax(0,1fr)}
+.kr-grid{display:grid;align-items:start;gap:10px;grid-template-columns:minmax(0,1fr)}
 @container (min-width:610px){.kr-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
-.kr-card{border:1px solid var(--border-color-primary,#8996a6);border-radius:10px;padding:12px!important;gap:9px!important;grid-template-columns:minmax(0,1fr)}
+.kr-card{align-content:start;border:1px solid var(--border-color-primary,#8996a6);border-radius:10px;padding:12px!important;gap:9px!important;grid-template-columns:minmax(0,1fr)}
 .kr-card strong{display:flex;align-items:center;gap:7px;font-weight:650}
 .kr-card strong:before{content:"";border-radius:50%;width:9px;height:9px;background:#287fe5}
 .kr-card:nth-child(2) strong:before{background:#df7024}
@@ -89,6 +104,21 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
 .kr-card button{flex:1}
 .kr-card button:first-child{background:#1768b6!important;color:white!important;border-color:#1768b6!important}
 .kr-card button:hover{filter:brightness(1.1)}
+.kr-stack{display:grid;gap:7px;border-top:1px solid var(--border-color-primary,#8996a6);padding-top:9px}
+.kr-stack-title{display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:650}
+.kr-stack-item{display:grid;grid-template-columns:minmax(0,1fr) 76px 28px;gap:5px;align-items:center}
+.kr-stack-item input,.kr-stack-item select{box-sizing:border-box;width:100%;height:34px;padding:4px 6px;margin:0!important;border:1px solid var(--border-color-primary,#888);border-radius:6px;color:inherit;background:var(--background-fill-secondary)}
+.kr-stack-item select{text-overflow:ellipsis}
+.kr-stack-item input{text-align:center;font-variant-numeric:tabular-nums!important}
+.kr-stack-item.kr-turbo{grid-template-columns:minmax(0,1fr) 70px 30px 26px}
+.kr-stack-item .kr-face{display:grid;place-items:center;height:30px;padding:0;border:1px solid var(--border-color-primary,#8996a6);border-radius:6px;background:var(--background-fill-secondary);color:var(--body-text-color-subdued,#808998)}
+.kr-stack-item .kr-face[aria-pressed=true]{background:#1768b6;color:white;border-color:#1768b6}
+.kr-stack-item .kr-face:disabled{cursor:default;opacity:.45}
+.kr-stack-item small{grid-column:1/-1}
+.kr-stack-item .kr-remove{height:30px;border-radius:6px;color:inherit;font-size:19px!important}
+.kr-stack-item .kr-remove:hover{background:var(--background-fill-secondary);color:var(--error-text-color,#ce4242)}
+.kr-stack-add{flex:0 0 auto!important;color:var(--link-text-color,#387bcc);padding:4px}
+.kr-stack-add:disabled{opacity:.55;cursor:default}
 .kr-editor small{font-size:12px;opacity:.84;line-height:1.45}
 .kr-card small:empty,.kr-off>div,.kr-marked .kr-card>label{display:none!important}
 .kr-hint{padding:7px 10px;border-left:3px solid #4785c7;background:var(--background-fill-secondary)}
@@ -141,7 +171,8 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
         input.value=updated;
         input.dispatchEvent(new Event("input",{bubbles:true}));
       }
-      swapFields();
+      swapFields(values[1].adapters,values[0].adapters);
+      pair.forEach(card=>renderExtras(card,true));
       feedback.textContent=turbo?"Swapped characters · "+units.filter(u=>u.tags.length).length+" marked requests. Boxes unchanged.":"Swapped adapters and strengths. Check triggers in the Raw prompt.";
     }catch(e){feedback.textContent=e.message}
   };
@@ -157,6 +188,116 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
     }
     return "";
   }
+  function renderExtras(card,force=false){
+    if(!card.extraRows)return;
+    const extras=readExtras(card.side),signature=JSON.stringify(extras);
+    if(!force&&signature===card.extraSignature)return;
+    card.extraSignature=signature;
+    fill(card);
+    card.extraRows.replaceChildren();
+    const primary=card.slot.value||"Off";
+    extras.forEach((entry,index)=>{
+      const row=document.createElement("div");
+      row.className="kr-stack-item";
+      const label=card.side+" additional LoRA "+(index+1);
+      const remove=document.createElement("button");
+      remove.type="button";remove.className="kr-remove";remove.textContent="×";
+      remove.title="Remove "+label;
+      remove.setAttribute("aria-label",remove.title);
+      const select=document.createElement("select");
+      select.setAttribute("aria-label",label);
+      select.add(new Option("Off","Off"));
+      const used=new Set([primary,...extras.filter((_,i)=>i!==index).map(x=>x.name)].filter(x=>x&&x!=="Off"));
+      for(const file of files){
+        const option=new Option(file.replace(/\.safetensors$/i,""),file);
+        option.disabled=used.has(file);
+        select.add(option);
+      }
+      if(entry.name!=="Off"&&!files.includes(entry.name))select.add(new Option("Missing · "+entry.name,entry.name));
+      select.value=entry.name;
+      select.title=entry.name;
+      const strength=document.createElement("input");
+      Object.assign(strength,{type:"number",min:"-10",max:"10",step:"0.05",value:entry.strength??1,
+        title:"Strength · −10 to 10 · 0 disables this LoRA"});
+      strength.setAttribute("aria-label",label+" strength");
+      const info=document.createElement("small");
+      info.setAttribute("role","status");
+      function rangeHint(){
+        const bounds=strength.dataset.range?.split(",").map(Number);
+        info.textContent=bounds&&entry.strength!==0&&(entry.strength<bounds[0]||entry.strength>bounds[1])
+          ?"Outside the published range ("+bounds.join(" to ")+")":"";
+      }
+      if(entry.name&&entry.name!=="Off"){
+        strength.profile=api("profile?name="+encodeURIComponent(entry.name));
+        strength.profile.then(data=>{
+          if(!strength.isConnected||!data.slider_range)return;
+          strength.dataset.range=data.slider_range.join(",");
+          strength.title+=" · Published range "+data.slider_range.join(" to ");
+          rangeHint();
+        }).catch(()=>{});
+      }
+      row.append(select,strength);
+      if(turbo){
+        row.classList.add("kr-turbo");
+        const face=document.createElement("button");
+        face.type="button";
+        face.className="kr-face";
+        face.disabled=!entry.name||entry.name==="Off";
+        face.setAttribute("aria-label",label+" · Use during face refinement");
+        face.innerHTML='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="7" r="4"/><path d="M4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2"/></svg>';
+        function showFace(){
+          const on=entry.face===true;
+          face.setAttribute("aria-pressed",String(on));
+          face.title="Face refinement "+(on?"ON":"OFF")+" · Include this LoRA when Refine faces individually is enabled.";
+        }
+        face.onclick=()=>{entry.face=!entry.face;showFace();persist()};
+        showFace();
+        row.append(face);
+      }
+      row.append(remove,info);
+      card.extraRows.append(row);
+      function persist(){
+        card.extraSignature=JSON.stringify(extras);
+        writeExtras(card.side,extras);
+      }
+      strength.onchange=()=>{
+        const value=strength.valueAsNumber;
+        const others=extras.filter((x,i)=>i!==index&&enabled(x)).length;
+        if(!Number.isFinite(value)||Math.abs(value)>10){
+          info.textContent="Enter a strength from −10 to 10.";
+        }else if(value!==0&&entry.name!=="Off"&&others>=extraLimit(card)){
+          info.textContent="Disable another LoRA first.";
+        }else{
+          entry.strength=value;
+          rangeHint();
+          persist();
+        }
+        strength.value=entry.strength??1;
+      };
+      remove.onclick=()=>{extras.splice(index,1);writeExtras(card.side,extras);renderExtras(card,true)};
+      select.onchange=()=>{
+        const selected=select.value;
+        const full=extras.filter((x,i)=>i!==index&&enabled(x)).length>=extraLimit(card);
+        extras[index]={id:newId(),name:selected,strength:full?0:1,face:false};
+        writeExtras(card.side,extras);
+        renderExtras(card,true);
+        if(selected==="Off"||full)return;
+        const number=card.extraRows.children[index].querySelector("input");
+        let touched=false;
+        number.addEventListener("input",()=>{touched=true},{once:true});
+        number.profile.then(data=>{
+          if(!number.isConnected||!active||touched||number===root.activeElement)return;
+          const value=Number(data.strength);
+          if(data.strength&&Number.isFinite(value)&&Math.abs(value)<=10){
+            number.value=value;
+            number.onchange();
+          }
+        }).catch(()=>{}); // Manual strength remains available without metadata.
+      };
+    });
+    card.addExtra.disabled=extras.length>=extraLimit(card);
+    card.addExtra.title=card.addExtra.disabled?"All slots in use.":"Add another independently weighted LoRA.";
+  }
   async function api(url,body) {
     const response=await fetch(new URL("krea_regions/"+url,document.baseURI),{
       cache:"no-store", ...(body?{method:"POST",headers:{"Content-Type":"application/json","X-Krea-Regions":"save"},body:JSON.stringify(body)}:{})
@@ -168,7 +309,12 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
   function fill(card){
     const name=card.slot.value||"Off";
     card.select.replaceChildren(new Option("Off","Off"));
-    for(const file of files)card.select.add(new Option(file.replace(/\.safetensors$/i,""),file));
+    const stacked=new Set(readExtras(card.side).filter(x=>x.name!=="Off").map(x=>x.name));
+    for(const file of files){
+      const option=new Option(file.replace(/\.safetensors$/i,""),file);
+      option.disabled=stacked.has(file)&&file!==name;
+      card.select.add(option);
+    }
     if(name!=="Off"&&!files.includes(name))card.select.add(new Option("Missing · "+name,name));
     card.select.value=name;
   }
@@ -178,7 +324,7 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
     try{
       files=await api("list");
       status.textContent=files.length+" LoRAs";
-      cards.forEach(card=>{fill(card);card.load()});
+      cards.forEach(card=>{fill(card);card.load();renderExtras(card,true)});
     }catch(e){
       status.textContent="Refresh failed. Enter a relative LoRA path or Off. "+e.message;
       for(const card of cards)card.slot.closest(".row,.gradio-row").classList.remove("kr-native");
@@ -205,11 +351,18 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
     box.prepend(head);
     const prompt=prompts.firstElementChild;
     if(turbo&&prompt)box.append(prompt);
+    const stack=document.createElement("section");stack.className="kr-stack";
+    const stackTitle=document.createElement("div");stackTitle.className="kr-stack-title";
+    const stackLabel=document.createElement("span");stackLabel.textContent="Additional LoRAs";
+    const addExtra=document.createElement("button");addExtra.type="button";addExtra.className="kr-stack-add";addExtra.textContent="+ Add LoRA";
+    stackTitle.append(stackLabel,addExtra);
+    const extraRows=document.createElement("div");extraRows.style.cssText="display:grid;gap:7px";
+    stack.append(stackTitle,extraRows);box.append(stack);
     grid.append(box);
     let serial=0,dirty=false;
-    const card={slot,select,box,remove(){serial++;row.classList.remove("kr-native");if(prompt)prompts.append(prompt);box.remove();slot.style.display=old}};
+    const card={slot,select,box,extraRows,addExtra,remove(){serial++;row.classList.remove("kr-native");if(prompt)prompts.append(prompt);box.remove();slot.style.display=old}};
     card.side=side;
-    card.snapshot=()=>({name:slot.value||"Off",strength:sliderFor(side).value,
+    card.snapshot=()=>({name:slot.value||"Off",strength:sliderFor(side).value,adapters:readExtras(side),
       word:trigger.value,power:power.value,source:info.textContent,dirty,
       pending:trigger.disabled&&slot.value!=="Off"});
     card.restore=value=>{
@@ -224,9 +377,19 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
       power.value=value.power;
       info.textContent=value.source;
       dirty=value.dirty;
-      box.classList.toggle("kr-off",value.name==="Off");
+      renderExtras(card,true);
       lock(value.name==="Off");
+      card.refreshOff();
       if(value.pending)card.load();
+    };
+    card.refreshOff=()=>box.classList.toggle("kr-off",(slot.value||"Off")==="Off"&&
+      !readExtras(side).some(enabled));
+    card.refreshExtras=force=>renderExtras(card,force);
+    addExtra.onclick=()=>{
+      const extras=readExtras(side);
+      if(extras.length>=extraLimit(card)){info.textContent="Remove an extra LoRA before adding another.";return}
+      extras.push({id:newId(),name:"Off",strength:1,face:false});
+      writeExtras(side,extras);renderExtras(card,true);
     };
     function display(data){
       trigger.value=data.trigger||"";
@@ -235,26 +398,55 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
       dirty=false;
     }
     function lock(value){for(const el of [apply,save,trigger,power])el.disabled=value}
-    trigger.oninput=power.oninput=()=>{dirty=true};
+    const triggerKey=side.toLowerCase()+"Trigger";
+    card.triggerState=()=>JSON.stringify(getState()?.[triggerKey]);
+    trigger.oninput=()=>{
+      dirty=true;
+      if(turbo){
+        getState()[triggerKey]={name:slot.value,word:trigger.value.trim()};
+        card.lastTrigger=card.triggerState();
+        commit();
+      }
+    };
+    power.oninput=()=>{dirty=true};
     card.load=async(body)=>{
       const name=slot.value||"Off";
-      if(!body&&card.name===name&&dirty)return;
+      if(!body&&card.name===name&&dirty&&card.lastTrigger===card.triggerState())return;
       card.name=name;
+      card.lastTrigger=card.triggerState();
       const id=++serial;
       lock(true);
       if(!body)display({});
-      box.classList.toggle("kr-off",name==="Off");
-      if(name==="Off"){info.textContent="";return}
+      card.refreshOff();
+      if(name==="Off"){info.textContent="";renderExtras(card);return}
       info.textContent=body?"Saving…":"Reading…";
       try{
         const data=await api("profile?name="+encodeURIComponent(name),body);
-        if(id===serial){display(data);lock(false);if(body)info.textContent="Saved. "+info.textContent}
+        if(id===serial){
+          display(data);lock(false);
+          const manual=getState()?.[triggerKey];
+          if(turbo&&!body&&manual?.name===name){
+            trigger.value=manual.word;
+            info.textContent="Trigger · manual / Strength · "+(data.strength_source||"unknown");
+          }
+          if(body){
+            if(turbo){delete getState()[triggerKey];card.lastTrigger=card.triggerState();commit()}
+            info.textContent="Saved. "+info.textContent;
+          }
+        }
       }catch(e){if(id===serial){info.textContent=e.message;lock(false)}}
     };
     select.onchange=()=>{
+      if(select.value!=="Off"&&readExtras(side).filter(enabled).length>=maxAdapters){
+        info.textContent="Disable one extra first.";select.value=slot.value||"Off";return;
+      }
+      if(select.value!=="Off"&&readExtras(side).some(x=>x.name===select.value)){
+        info.textContent="Already selected in Additional LoRAs.";select.value=slot.value||"Off";return;
+      }
       slot.value=select.value;
       slot.dispatchEvent(new Event("input",{bubbles:true}));
       card.load();
+      renderExtras(card,true);
     };
     save.onclick=()=>card.load({trigger:trigger.value.trim(),strength:power.value.trim()});
     apply.onclick=()=>{
@@ -278,7 +470,7 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
       info.textContent=turbo?"Applied to current settings.":"Raw uses the main prompt. Add the trigger there.";
     };
     cards.push(card);
-    fill(card);card.load();
+    fill(card);card.load();renderExtras(card,true);card.refreshOff();
   }
   function update(){
     if(!active)return;
@@ -291,7 +483,12 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
     for(const card of [...cards]){
       if(!card.box.isConnected||!card.slot.closest("label")?.textContent.includes("character LoRA")){
         card.remove();cards.splice(cards.indexOf(card),1);
-      }else if(card.name!==(card.slot.value||"Off")){fill(card);card.load()}
+        continue;
+      }
+      if(card.name!==(card.slot.value||"Off")||card.lastTrigger!==card.triggerState()){
+        fill(card);card.load();renderExtras(card,true)
+      }
+      card.refreshExtras();card.refreshOff();
     }
     if(cards.length<2){
       for(const side of ["Left","Right"]){

@@ -57,7 +57,7 @@
       const s=get();
       const prompt=[...root.querySelectorAll("#wangp-prompt-advanced textarea,#wangp-prompt-wizard textarea")].find(t=>t.getClientRects().length);
       return JSON.stringify([prompt?.value,root.querySelector("#wangp-resolution input")?.value,
-        buttons.map(b=>b.textContent),s.method,s.fusion,s.k2_left_prompt,s.k2_right_prompt,s.framing]);
+        buttons.map(b=>b.textContent),s.adapters,s.method,s.fusion,s.k2_left_prompt,s.k2_right_prompt,s.framing,s.smartRouting,s.leftTrigger,s.rightTrigger]);
     }
     const stale=()=>signature!==fingerprint()||(seedValue()!=null&&Number(seedValue())!==seed);
     function status(){
@@ -240,7 +240,7 @@
         label.textContent=(side==="left"?"Left":"Right")+" prompt";
         const input=document.createElement("textarea");
         input.rows=2;
-        input.placeholder="Trigger, appearance and action";
+        input.placeholder="Identity trigger";
         input.style.cssText="display:block;width:100%;box-sizing:border-box;resize:vertical;padding:9px;margin-top:5px;border:1px solid var(--border-color-primary,#888);border-radius:6px;color:inherit;background:var(--background-fill-secondary)";
         input.oninput=()=>{state[key]=input.value;save()};
         sync.push(()=>{input.value=state[key]??""});
@@ -285,6 +285,58 @@
       const autoHelp=document.createElement("small");
       autoHelp.textContent="Check both faces halfway through sampling and protect their regions. Retry at 75% if needed. No separate draft required.";
       methodHelp.after(auto,autoHelp);
+      const tools=document.createElement("details");
+      tools.innerHTML='<summary style="cursor:pointer">Prompt routing</summary>';
+      {
+      {
+      const routing=document.createElement("div");
+      routing.style.cssText="display:grid;gap:7px;margin:9px 0;min-width:0";
+      routing.innerHTML='<label>Smart Prompt Routing<select style="width:100%;margin-top:5px"><option value="off">Off</option><option value="smart">Smart</option><option value="ai">Smart + AI</option></select></label><small></small><button type="button">Preview processed prompt</button><small role="status"></small><textarea readonly aria-label="Processed prompts" rows="5" hidden></textarea><button type="button" hidden>Copy processed prompts</button>';
+      const [mode,help,preview,status,output,copy]=[routing.querySelector("select"),...Array.from(routing.children).slice(1)];
+      for(const el of [preview,copy,output])el.style.cssText="padding:8px;border-radius:6px;background:var(--background-fill-secondary);color:inherit;border:1px solid var(--border-color-primary);width:100%";
+      mode.setAttribute("aria-label","Smart Prompt Routing");
+      mode.onchange=()=>{state.smartRouting=mode.value==="ai"?"ai":mode.value==="smart";sync.forEach(fn=>fn());save()};
+      sync.push(()=>{
+        mode.value=state.smartRouting==="ai"?"ai":state.smartRouting===true||state.smartRouting==="smart"?"smart":"off";
+        help.textContent=mode.value==="off"?"Use prompts as written.":(mode.value==="ai"?"Uses WanGP Enhance Prompt, including its remote provider if configured. Falls back to Smart if unavailable. Disable automatic Enhance Prompt to avoid a second rewrite. ":"Move descriptions to the shared scene by side. ")+"Start each character prompt with its exact trigger.";
+        output.hidden=copy.hidden=true;
+        status.textContent="";
+      });
+      preview.onclick=async()=>{
+        const root=field.getRootNode(),btn=root.querySelector("button#kr-route-button,#kr-route-button button"),result=root.querySelector("textarea#kr-route-result,#kr-route-result textarea,#kr-route-result input");
+        if(!btn||!result){status.textContent="Preview requires the main WanGP generation form.";return}
+        const before=result.value;
+        preview.disabled=true;output.hidden=copy.hidden=true;status.textContent="Processing…";
+        try{
+          btn.click();
+          for(let i=0;i<1200&&(!result.value||before===result.value);i++)await new Promise(r=>setTimeout(r,250));
+          if(!result.value||before===result.value)throw Error("Preview timed out. Check WanGP.");
+          const data=JSON.parse(result.value);
+          if(data.error)throw Error(data.error);
+          output.value=data.rows.map(r=>r.prompt).join("\n\n");
+          status.textContent=data.rows.map((r,i)=>(i+1)+". "+r.status).join(" · ");
+          output.hidden=copy.hidden=false;
+        }catch(e){status.textContent=e.message}finally{preview.disabled=false}
+      };
+      copy.onclick=async()=>{try{await navigator.clipboard.writeText(output.value);status.textContent="Copied."}catch{output.focus();output.select();status.textContent="Press Ctrl+C to copy."}};
+      tools.append(routing);
+      }
+      }
+      for(const [key,label,help] of [
+        ["soloFace","Individual face prompt (experimental)","Use a single-person prompt for each face crop. Both triggers must match. Keep face denoise at 0.50 or lower."]
+      ]){
+        const button=auto.cloneNode(false),note=document.createElement("small");
+        button.setAttribute("aria-label",label);
+        button.style.cssText+=";display:block;width:100%;margin:8px 0 3px";
+        button.onclick=()=>{state[key]=!state[key];sync.forEach(fn=>fn());save()};
+        sync.push(()=>{
+          button.textContent=label+(state[key]?" · ✓ ON":" · OFF");
+          button.setAttribute("aria-checked",String(!!state[key]));
+        });
+        note.textContent=help;
+        tools.append(button,note);
+      }
+      autoHelp.after(tools);
       auto.onclick=()=>{state.autoComposition=!state.autoComposition;sync.forEach(fn=>fn());save()};
       function recommend(){
         Object.assign(state,{method:"unified",face:.45,scale:1,fusion:1.3,body:0,boost:0,
@@ -306,7 +358,7 @@
         auto.setAttribute("aria-checked",String(!!state.autoComposition));
         restore.hidden=!unified;
         methodHelp.hidden=!unified;
-        hint.dataset.promptHelp=unified?"Use both character prompts or [L] and [R] in the main prompt.":classicHint;
+        hint.dataset.promptHelp=unified?"Describe clothing and actions by side in the scene. Use [L] triggerA [R] triggerB or the two character fields.":classicHint;
         hint.textContent=hint.dataset.promptHelp;
       });
       for (const [key,title,value,max] of [["boost","Early attention boost",0.5,3],["body","Body denoise",0.3,1],["face","Face denoise",0.4,1],["scale","Detail LoRA multiplier",0.7,2],["preview","Output mask overlay",0,0]]) {
@@ -484,12 +536,14 @@
         sync.forEach(fn=>fn());
         save();
       }
-    },()=>{
+    },(left,right)=>{
+      state.adapters={left,right};
+      [state.leftTrigger,state.rightTrigger]=[state.rightTrigger,state.leftTrigger];
       [state.k2_left_prompt,state.k2_right_prompt]=[state.k2_right_prompt,state.k2_left_prompt];
       [state.leftScale,state.rightScale]=[state.rightScale,state.leftScale];
       sync.forEach(fn=>fn());
       save();
-    });
+    },()=>state,save);
     if(turbo)draft=draftEditor(field,canvas,buttons,()=>state,save,draw);
     const presets=document.createElement("details");
     presets.style.cssText="padding:8px 0;border-top:1px solid var(--border-color-primary)";
@@ -543,7 +597,6 @@
     layoutTitle.before(presets);
     const fold=accordion(field,turbo);
     return {field,panel,turbo,remove(){draft?.clear();manager.remove();fold.clear();panel.remove();field.style.display=previous},update(){
-      manager.update();
       fold.update();
       const root=field.getRootNode();
       const res=root.querySelector("#wangp-resolution input")?.value?.match(/(\d{2,5})\s*[x×]\s*(\d{2,5})/i);
@@ -553,18 +606,25 @@
         const find=key=>labels.find(l=>l.textContent.includes(side+" "+key));
         const name=find("character LoRA")?.querySelector("textarea")?.value?.split("/").pop();
         const strength=find("strength")?.closest(".block")?.querySelector("input[type=range]")?.value;
-        const title=(i+1)+" · "+side+" · "+(name||"Off")+(strength?" × "+strength:"");
+        const extras=state?.adapters?.[side]??state?.adapters?.[side.toLowerCase()]??[];
+        const active=extras.filter(x=>x.name&&x.name!=="Off"&&Number(x.strength)!==0);
+        const main=name&&name!=="Off"&&Number(strength)!==0;
+        const first=main?name:active[0]?.name.split("/").pop();
+        const count=active.length+Number(!!main);
+        const title=(i+1)+" · "+side+" · "+(first?first+" × "+(main?strength:active[0].strength):"Off")+
+          (count>1?" + "+(count-1):"");
         if(btn.textContent!==title)btn.textContent=title;
         btn.title=find("prompt")?.querySelector("textarea")?.value||title;
         btn.style.overflowWrap="anywhere";
       });
       const ratio=res?+res[1]/+res[2]:1;
       draft?.tick();
-      if(last===field.value && aspect===ratio)return;
+      if(last===field.value && aspect===ratio){manager.update();return}
       aspect=ratio;
       canvas.width=Math.round(540*Math.min(1,ratio));canvas.height=Math.round(540*Math.min(1,1/ratio));
       last=field.value;
       state={boxes:[[0,0,.5,1],[.5,0,1,1]],priority:0,...(last.startsWith("{")?JSON.parse(last):{layout:last||"hug"})};
+      manager.update();
       layout.value=state.layout;priority.value=state.priority;
       sync.forEach(fn=>fn());draw();
     }};

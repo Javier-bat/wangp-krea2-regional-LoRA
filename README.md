@@ -1,4 +1,4 @@
-# Krea 2 Regional LoRA 0.5.2
+# Krea 2 Regional LoRA 0.6.0
 
 Place two character LoRAs in one scene. [Installation](#installation) · [Prompting guide](#basic-prompting-guide) · [Turbo settings](#generation-method-in-turbo)
 
@@ -6,25 +6,36 @@ Place two character LoRAs in one scene. [Installation](#installation) · [Prompt
 
 Start with **Krea 2 Turbo → Unified Regional (Recommended)** and batch size 1. Pick a different LoRA for each side. Load each only once, in its character card. Check the trigger and use the strength that worked for that LoRA in a solo portrait.
 
-Describe the shared scene once. Give each character a position, their exact trigger, clothing and an action. Replace `triggerA` and `triggerB` with your own triggers.
+Describe the scene, clothing and actions once in the main prompt. Assign details by position. Start with **only the identity triggers** in the two character fields. Replace `triggerA` and `triggerB` with your own triggers.
 
 | Field | Example |
 |---|---|
-| Main prompt | A waist-up photo of two friends sharing a side hug in a garden, both facing the camera, soft afternoon light. |
-| Left prompt | On the left, triggerA wears a white sweater and smiles at the camera. |
-| Right prompt | On the right, triggerB wears a black denim jacket and rests a hand on the friend's shoulder. |
+| Main prompt | A waist-up photo of two friends sharing a side hug in a garden, both facing the camera. The person on the left wears a white sweater. The person on the right wears a black denim jacket. |
+| Left prompt | triggerA |
+| Right prompt | triggerB |
 | Regional layout | Hug |
 
 **One-field alternative.** Paste this into the main prompt. The markers override the two character fields. Removing the markers restores those fields.
 
 ```text
-A candid photo of two friends at a café, seated side by side, eye-level camera, warm window light. [L] On the left, triggerA wears a green shirt and holds a cup. [R] On the right, triggerB wears a navy jacket and smiles.
+A candid photo of two friends at a café, seated side by side. The person on the left wears a green shirt and holds a cup. The person on the right wears a navy jacket and smiles. [L] triggerA [R] triggerB
 ```
 
 - **Extra person?** Mention the pair once in the shared scene. Remove repeated subject counts such as “one woman” and “single woman” from the character descriptions. Keep the same seed while testing. Boxes guide placement but cannot guarantee a head count.
 - **Weak likeness?** Check each trigger, remove conflicting hair or eye descriptions and keep both faces visible. Leave individual face refinement on and output mask overlay off. Check `face_left` and `face_right` in the console summary to see whether each pass ran.
 - **Multiple requests?** In paragraph queue mode, include a full scene and one ordered `[L]` and `[R]` pair per paragraph, separated by a blank line.
 - **Raw** uses the main prompt and spatial LoRAs only. Use Turbo for separate character prompts and face refinement.
+
+### Prompt routing (Turbo)
+
+Both switches are optional and off by default. Use the example above without either switch for the most control.
+
+- **Off** (default) keeps your scene and both character prompts unchanged.
+- **Smart** moves descriptions to the shared scene before encoding. For example, `Two friends. [L] triggerA wearing red [R] triggerB wearing blue` becomes `Two friends. Person on the left: wearing red. Person on the right: wearing blue [L] triggerA [R] triggerB`. Local rules handle each queue item individually. Previously enabled routing uses this mode.
+- **Smart + AI** runs Smart first, then asks WanGP's configured Prompt Enhancer to simplify the scene. The plugin reattaches the original triggers. Enable Prompt Enhancer in WanGP and use on-demand mode to avoid double enhancement. A remote provider receives the scene if configured. A local engine may temporarily offload models. Missing support or an unusable response falls back to Smart.
+- **Preview processed prompt** displays each prompt including optional box framing. Original fields stay editable. The last 64 scene and trigger combinations are cached across seeds. In image metadata, `k2_execution.processed_prompt.combined` contains the copyable prompt with both markers alongside the separate `shared`, `left` and `right` fields. `AI returned unchanged prompt` means the enhancer returned the Smart scene unchanged apart from possible whitespace differences. Smart may still have moved descriptions. Review AI output for changed attributes or swapped sides.
+- Enter missing triggers in the **Trigger** boxes. Saving defaults is optional. Each description must start with its trigger, optionally after “On the left,” or “On the right,” respectively. If either match fails, both prompts stay intact. Check `prompt_routing` in the console. Put extra activation words in the shared scene if you need them there. With several triggers per region, prefer manual placement and leave routing off.
+- **Individual face prompt** uses each matched trigger with a short single-person description during face refinement only. Use it experimentally if the full scene appears inside a face. Keep denoise around 0.45–0.50. Higher values can change expression, scale and lighting. If a face looks pasted on, reduce denoise or turn refinement off.
 
 ## Generation method in Turbo
 
@@ -57,6 +68,14 @@ Composition presets save layout, overlap priority, boundaries and routing in thi
 Expand Krea 2 Regional LoRA. Refresh LoRAs rescans the local Krea 2 folder, including subfolders. Select a file to inspect trigger and strength suggestions. Each field shows its source. Saved overrides take precedence over adjacent JSON and embedded metadata. Unknown values stay blank.
 
 Apply uses the selected strength and prepends the trigger to the Turbo character prompt. Check for a previous trigger when changing characters. For a range, enter one value first. Raw uses the main prompt, so add its trigger manually. Save defaults writes the two fields to a separate `<stem>.regions.json` beside the adapter. Blank fields fall back to other metadata. Refresh keeps current prompts and slider settings. Requires Wan2GP with plugin web app support.
+
+### Multiple LoRAs per character (0.6.0)
+
+Choose **+ Add LoRA** in either character card. Select a file and edit its strength directly. A single saved strength is suggested automatically. Use **×** to remove a row. Start with a fixed seed, separated subjects and Side by side. Test each extra alone before combining them. Follow the slider author's range. Signed strength controls the adapter, but the model may still change the other character through shared attention. Keep body sliders out of face refinement.
+
+The primary identity uses 0 to 2. Extras accept −10 to +10. For a signed slider LoRA, compare −1, 0 and +1 with a fixed seed. Zero skips the file. Remove any manually inserted trigger for a clean baseline. Negative values reverse the adapter contribution. The visual result depends on its training.
+
+All adapters share the character's mask and prompt. Unified keeps the original Text Fusion Strength for the primary identity. Each extra multiplies that setting by its signed strength when it includes text fusion layers. In Turbo, click the person icon beside an extra to include it in individual face refinement. Gray means off (default), blue means on. Enable it for effects such as makeup or braces. The main generation and body passes still use the extra either way. Existing tasks retain their saved face settings. Stacking adds active projections and can increase memory use or change likeness. It does not create extra character regions. The initial UI allows four active adapters per character; if the first slot is Off, up to four additional slots can be active.
 
 Turbo now uses five native settings. Both character prompts and identity separation are stored inside the regional editor. Older queue/API requests with separate prompt fields are accepted. When reloading older images through the form, check both prompts and the separation mode before generating.
 
@@ -91,7 +110,7 @@ The plugin releases sampling-only routing buffers before refinement. It does not
 
 Watch the Wan2GP progress line during refinement. The console summary and the `k2_execution` output metadata field distinguish requested settings from completed operations. For example, `face_left` can show an applied crop with its size and denoise, or a reason such as low RAM or no unique face. Metadata requires a host and output format that preserve generation settings.
 
-Restart WanGP and select Krea 2 Turbo in the generation form. No separate tab is required. Select two adapters in Left character LoRA and Right character LoRA. Leave both Off for normal inference. Do not also load them globally. Disable NAG, prompt rewriting, compilation and CUDA graph capture. Use batch size 1.
+Restart WanGP and select Krea 2 Turbo in the generation form. No separate tab is required. Select two adapters in Left character LoRA and Right character LoRA. Disable all primary and extra adapters for normal inference. Do not also load them globally. Disable NAG, prompt rewriting, compilation and CUDA graph capture. Use batch size 1.
 
 ## Classic Regional modes
 
@@ -113,7 +132,7 @@ Change one setting at a time and compare at the same seed.
 | Output mask overlay | Replaces the output with a tinted view of regional influence. Skips detail passes. Switch off for the final image. |
 | Body denoise | Reprocesses each whole region, including any background or faces inside it. Start at 0.30. |
 | Face denoise | After body refinement, looks for one unambiguous frontal face per region. Unified starts at 0.45. Profiles, occlusions and ambiguous matches may be skipped. |
-| Detail LoRA multiplier | Scales the active regional adapter during crop passes only. Unified uses 1.0 by default. Classic defaults to 0.70. |
+| Detail LoRA multiplier | Scales all active regional adapters during crop passes only. Unified uses 1.0 by default. Classic defaults to 0.70. |
 
 Detail passes use the same Turbo model and masked image conditioning. Each crop runs separately with a budget of 768 × 768 pixels. Global LoRAs remain active. A failed detail operation returns the original generation. Check the console for skipped faces and errors. These passes can change expression or clothing and increase runtime. The default strengths are starting points, not calibrated recommendations.
 
@@ -125,10 +144,9 @@ The layout and separate refinement controls were inspired by [CliffNodes](https:
 
 ## Troubleshooting
 
-The console reports regional pairs, skipped global pairs and active projections for each side. A pinned RAM warning can affect transfer speed. If the loader reports missing matrices, check the adapter format. If the GPU backend rejects attention bias, the plugin retries without the boost. Set a character strength to zero to disable its adapter.
+The console reports regional pairs, skipped global pairs and active projections for each side. A pinned RAM warning can affect transfer speed. If the loader reports missing matrices, check the adapter format. If the GPU backend rejects attention bias, the plugin retries without the boost. Set one adapter's strength to zero to disable it; other adapters for that character remain active.
 
 ## Planned improvements
 
-- **0.6.0 - Multiple LoRAs per character:** add independent adapters and strengths to each character while retaining backward compatibility with existing two-character settings.
 - **0.7.0 - Dynamic characters:** explore three or more characters with stable region identifiers and per-character prompts and adapters.
 

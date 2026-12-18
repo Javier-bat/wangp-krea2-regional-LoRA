@@ -6,15 +6,23 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request
 
 
+EXTRA_LIMIT = 10
+
+
 def strength(value):
     if isinstance(value, list):
+        if len(value) not in (1, 2):
+            return ""
         value = "-".join(map(str, value))
-    parts = str(value).strip().replace(",", ".").replace("–", "-").split("-")
-    if len(parts) not in (1, 2) or not all(re.fullmatch(r"\s*\d*\.?\d+\s*", v) for v in parts):
+    number = r"([+-]?\d*\.?\d+)"
+    match = re.fullmatch(number + r"(?:\s*[-–]\s*" + number + r")?",
+                         str(value).strip().replace(",", "."))
+    if not match:
         return ""
-    if not 0 <= float(parts[0]) <= float(parts[-1]) <= 2:
+    low, high = match.groups()
+    if not -EXTRA_LIMIT <= float(low) <= float(high or low) <= EXTRA_LIMIT:
         return ""
-    return "-".join(v.strip() for v in parts)
+    return "-".join(part for part in (low, high) if part)
 
 
 def read_profile(path):
@@ -37,7 +45,14 @@ def read_profile(path):
                     break
     try:
         with safe_open(str(path), framework="pt", device="cpu") as handle:
-            merge(handle.metadata(), "Safetensors")
+            meta = handle.metadata() or {}
+            merge(meta, "Safetensors")
+            try:
+                low, high = float(meta["slider_public_min"]), float(meta["slider_public_max"])
+                if -1000 <= low < high <= 1000:
+                    result["slider_range"] = [low, high]
+            except (KeyError,TypeError,ValueError):
+                pass
     except Exception:
         result["warning"] = "Could not read adapter header."
     for suffix, source in ((".json", "JSON"), (".safetensors.json", "JSON"), (".regions.json", "Saved")):
@@ -83,7 +98,7 @@ def character_app(folder):
         word = data.get("trigger", "")
         raw = data.get("strength", "")
         if not isinstance(word, str) or len(word) > 256 or (raw != "" and not strength(raw)):
-            raise HTTPException(400, "Use a trigger up to 256 characters and a strength or range within 0–2.")
+            raise HTTPException(400, "Use a trigger up to 256 characters and a strength or range within -10 to 10.")
         target = path.with_suffix(".regions.json")
         if target.is_symlink():
             raise HTTPException(400, "Cannot save to a link.")

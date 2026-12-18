@@ -92,7 +92,7 @@ def preview_steps(custom):
 
 
 def queue_preview(wgp, model, wizard, variables, text, args, values):
-    from .plugin import split_prompt
+    from .plugin import split_prompt, adapter_specs
     inputs=dict(inspect.signature(wgp["save_inputs"]).bind("state",*values).arguments)
     inputs.pop("target")
     inputs.pop("image_mask_guide",None)
@@ -125,8 +125,7 @@ def queue_preview(wgp, model, wizard, variables, text, args, values):
     opts=options(custom.get("k2_layout","hug"))
     if opts["layout"]!="boxes":
         raise ValueError("Select Custom boxes.")
-    if not any(custom.get("k2_"+side) not in (None,"","Off") and
-               float(custom.get("k2_"+side+"_strength",1)) for side in ("left","right")):
+    if not any(adapter_specs(custom,opts).values()):
         raise ValueError("Enable at least one character LoRA.")
     if not split_prompt(prompts[0],opts) and opts.get("method")=="unified":
         raise ValueError("Fill both character prompts or use [L] and [R].")
@@ -173,10 +172,53 @@ def bind_preview(plugin,c):
         except Exception as exc:
             return gr.skip(),json.dumps(dict(error=str(exc),id=secrets.token_hex(5)))
 
+    def process(model,wizard,variables,text,*values):
+        from .plugin import processed_parts
+        try:
+            n=len(c["prompt_vars"])
+            inputs=dict(inspect.signature(wgp["save_inputs"]).bind("state",*values[n:]).arguments)
+            inputs.pop("target")
+            inputs.pop("image_mask_guide",None)
+            state=inputs["state"]
+            if model!=wgp["get_state_model_type"](state) or wgp["get_base_model_type"](model)!="krea2_turbo":
+                raise ValueError("Select Krea 2 Turbo.")
+            if wizard=="on":
+                inputs["prompt"],err=wgp["extract_prompt_from_wizard"](state,variables,inputs["prompt"],text,False,*values[:n])
+                if err:
+                    raise ValueError(err)
+            inputs=wgp["prepare_inputs_dict"]("state",inputs)
+            cfg=inputs.get("custom_settings") or {}
+            opts=options(cfg.get("k2_layout") or "hug")
+            prompts=wgp["prompt_parser"].split_prompt_units(inputs["prompt"],inputs["multi_prompts_gen_type"])
+            def enhance(texts,instructions,limit,seed):
+                # The UI does not own the GPU. Use the manual Enhance Prompt lock.
+                out=wgp["exec_prompt_enhancer_engine"](state,model,
+                    dict(text_prompt_enhancer_instructions=instructions,text_prompt_enhancer_max_tokens=limit),
+                    "T",texts,[None],None,True,False,seed,lambda *a,**k:None,-1)
+                return out[0] if out and isinstance(out[0],list) else out
+            rows=[]
+            for i,prompt in enumerate(prompts,1):
+                report={}
+                parts=processed_parts(prompt,opts,{**cfg,**opts},report,enhance)
+                if not parts:
+                    raise ValueError("Fill both character prompts or use [L] and [R].")
+                shared,left,right=parts
+                rows.append(dict(status=report.get("prompt_routing","Off"),prompt=f"{shared} [L] {left} [R] {right}"))
+            if not rows:
+                raise ValueError("Enter a prompt first.")
+            return json.dumps(dict(rows=rows,id=secrets.token_hex(5)))
+        except Exception as exc:
+            return json.dumps(dict(error=str(exc),id=secrets.token_hex(5)))
+
     def bridge():
         with gr.Column(elem_id="kr-draft-bridge") as panel:
             button=gr.Button("Queue Krea draft",elem_id="kr-draft-button")
             result=gr.Textbox(elem_id="kr-draft-result",interactive=False)
+            route=gr.Button("Process regional prompts",elem_id="kr-route-button")
+            routed=gr.Textbox(elem_id="kr-route-result",interactive=False)
+        route.click(process,[c["model_choice"],c["wizard_prompt_activated_var"],c["wizard_variables_var"],
+                             c["wizard_prompt"],*c["prompt_vars"],*c["gen_inputs"]],
+                    [routed],show_progress="hidden",api_name=False)
         button.click(submit,[c["model_choice"],c["wizard_prompt_activated_var"],c["wizard_variables_var"],
                              c["wizard_prompt"],*c["prompt_vars"],*c["gen_inputs"]],
                      [c["seed"],result],show_progress="hidden",api_name=False)

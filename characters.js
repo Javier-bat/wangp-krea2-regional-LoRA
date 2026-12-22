@@ -4,7 +4,7 @@ function hasTrigger(text,word){
   return new RegExp("(^|[^\\p{L}\\p{N}_])"+escaped+"(?![\\p{L}\\p{N}_])","iu").test(text);
 }
 // Track positions in the original text so comments, blank lines and CRLF survive.
-function promptUnits(text,kind){
+function promptUnits(text,kind,trio=false){
   const units=[];
   let current=null;
   for(const match of text.matchAll(/[^\r\n]*(?:\r\n?|\n|$)/g)){
@@ -19,13 +19,13 @@ function promptUnits(text,kind){
       units.push(current);
     }
     current.end=match.index+line.length;
-    for(const tag of line.matchAll(/\[[LR]\]/g)){
+    for(const tag of line.matchAll(/\[[LCR]\]/g)){
       current.tags.push({name:tag[0],pos:match.index+tag.index});
     }
   }
   const marked=units.some(u=>u.tags.length);
-  const invalid=units.findIndex(u=>u.tags.length&&u.tags.map(t=>t.name).join("")!=="[L][R]");
-  const bad=invalid<0?"":"Request "+(invalid+1)+": use one [L] followed by one [R]. Check the queue mode.";
+  const invalid=units.findIndex(u=>u.tags.length&&u.tags.map(t=>t.name).join("")!==(trio?"[L][C][R]":"[L][R]"));
+  const bad=invalid<0?"":"Request "+(invalid+1)+(trio?": use [L] [C] [R]. Check the queue mode.":": use one [L] followed by one [R]. Check the queue mode.");
   return {units,marked,bad};
 }
 
@@ -33,9 +33,10 @@ function applyToUnits(text,units,side,word){
   let result=text;
   for(const {tags,end} of [...units].reverse()){
     if(!tags.length)continue;
-    const left=side==="Left";
-    const start=tags[left?0:1].pos+3;
-    const part=text.slice(start,left?tags[1].pos:end)
+    const index=tags.findIndex(t=>t.name==="["+side[0]+"]");
+    if(index<0)continue;
+    const start=tags[index].pos+3;
+    const part=text.slice(start,tags[index+1]?.pos??end)
       .split(/\r\n?|\n/).filter(line=>!line.trimStart().startsWith("#")).join("\n");
     if(hasTrigger(part,word))continue;
     const suffix=part.trim()?",":"";
@@ -44,15 +45,17 @@ function applyToUnits(text,units,side,word){
   return result;
 }
 
-function swapSections(text,units){
+function swapSections(text,units,first="Left",second="Right"){
   // Work backwards so offsets in previous requests remain valid.
   for(const {tags,end} of [...units].reverse()){
     if(!tags.length)continue;
-    const a=tags[0].pos+3,b=tags[1].pos;
-    const left=text.slice(a,b),right=text.slice(b+3,end);
+    const [i,j]=[first,second].map(side=>tags.findIndex(t=>t.name==="["+side[0]+"]")).sort((a,b)=>a-b);
+    if(i<0||i===j)throw Error("Check character markers before swapping.");
+    const a=tags[i].pos+3,b=tags[j].pos+3,stop=tags[j+1]?.pos??end;
+    const left=text.slice(a,tags[i+1].pos),right=text.slice(b,stop);
     const l=left.trim(),r=right.trim();
     if(!l||!r)throw Error("Fill both marked sections before swapping.");
-    text=text.slice(0,a)+left.replace(l,()=>r)+"[R]"+right.replace(r,()=>l)+text.slice(end);
+    text=text.slice(0,a)+left.replace(l,()=>r)+text.slice(tags[i+1].pos,b)+right.replace(r,()=>l)+text.slice(stop);
   }
   return text;
 }
@@ -86,9 +89,10 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
   const grid=document.createElement("div"),style=document.createElement("style");
   grid.className="kr-grid";bar.className="kr-bar";
   style.textContent=`
-.kr-native{display:none!important}
+.kr-strength-hidden,.kr-native{display:none!important}
 .kr-editor{container-type:inline-size;line-height:1.4;min-width:0}
-.kr-bar{display:flex;justify-content:space-between;align-items:center}
+.kr-editor [hidden]{display:none!important}
+.kr-bar{flex-wrap:wrap;gap:6px;display:flex;justify-content:space-between;align-items:center}
 .kr-bar button,.kr-card button{font:600 13px system-ui!important;cursor:pointer}
 .kr-bar button{color:var(--link-text-color,#387bcc)}
 .kr-grid{display:grid;align-items:start;gap:10px;grid-template-columns:minmax(0,1fr)}
@@ -96,7 +100,15 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
 .kr-card{align-content:start;border:1px solid var(--border-color-primary,#8996a6);border-radius:10px;padding:12px!important;gap:9px!important;grid-template-columns:minmax(0,1fr)}
 .kr-card strong{display:flex;align-items:center;gap:7px;font-weight:650}
 .kr-card strong:before{content:"";border-radius:50%;width:9px;height:9px;background:#287fe5}
-.kr-card:nth-child(2) strong:before{background:#df7024}
+.kr-card[data-side=Right] strong:before{background:#df7024}
+.kr-card[data-side=Center] strong:before{background:#119779}
+.kr-grid.trio{grid-template-columns:minmax(0,1fr)}
+.kr-grid.trio .kr-card:not(.current){display:none!important}
+.kr-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.kr-tabs button{min-width:0;text-align:left;cursor:pointer;padding:8px;border:1px solid var(--border-color-primary,#8996a6);border-radius:8px;color:inherit}
+.kr-tabs button[aria-pressed=true]{background:var(--background-fill-secondary);box-shadow:inset 0 -3px var(--side);border-color:var(--side)}
+.kr-tabs small{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.kr-card .kr-active-strength input[type=number]{width:100%;box-sizing:border-box;background:var(--background-fill-secondary);color:inherit;border-radius:6px;padding:6px;border:1px solid var(--border-color-primary,#888)}
 .kr-editor label{display:block;font-weight:550;font-size:13px}
 .kr-editor select,.kr-editor textarea,.kr-card input{font:400 14px/1.4 system-ui!important;min-width:0;max-width:100%;margin-top:3px}
 .kr-editor select{appearance:auto!important}
@@ -120,11 +132,55 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
 .kr-stack-add{flex:0 0 auto!important;color:var(--link-text-color,#387bcc);padding:4px}
 .kr-stack-add:disabled{opacity:.55;cursor:default}
 .kr-editor small{font-size:12px;opacity:.84;line-height:1.45}
-.kr-card small:empty,.kr-off>div,.kr-marked .kr-card>label{display:none!important}
+.kr-card small:empty,.kr-off>div,.kr-marked .kr-card>[data-prompt]{display:none!important}
 .kr-hint{padding:7px 10px;border-left:3px solid #4785c7;background:var(--background-fill-secondary)}
 .kr-editor summary{font-size:14px}
 `;
   panel.prepend(style,bar,grid);
+  const tabs=document.createElement("div");
+  tabs.className="kr-tabs";
+  grid.before(tabs);
+  let current="Left";
+  const tabSides=["Left","Center","Right"];
+  for(const [i,side] of tabSides.entries()){
+    const btn=document.createElement("button");
+    btn.type="button";
+    btn.style.setProperty("--side",["#287fe5","#119779","#df7024"][i]);
+    btn.textContent=side;
+    btn.append(document.createElement("small"));
+    btn.onclick=()=>{current=side;renderTabs()};
+    tabs.append(btn);
+  }
+  const hiddenRows=new Set();
+  function restoreRows(){
+    hiddenRows.forEach(row=>row.classList.remove("kr-strength-hidden"));
+    hiddenRows.clear();
+  }
+  function renderTabs(){
+    const three=!!getState()?.trio;
+    if(!three)restoreRows();
+    else for(const side of ["Left","Right"]){
+      const row=sliderFor(side)?.closest(".row,.gradio-row");
+      if(row&&!row.contains(panel)&&!hiddenRows.has(row)){
+        row.classList.add("kr-strength-hidden");
+        hiddenRows.add(row);
+      }
+    }
+    tabs.hidden=!three;
+    grid.classList.toggle("trio",three);
+    swapPair.hidden=!three;
+    const swapLabel=three?"Swap":"Swap characters";
+    if(swap.textContent!==swapLabel)swap.textContent=swapLabel;
+    for(const [i,side] of tabSides.entries()){
+      const card=cards.find(c=>c.side===side),btn=tabs.children[i];
+      btn.setAttribute("aria-pressed",String(side===current));
+      if(!card)continue;
+      card.box.hidden=side==="Center"&&!three;
+      card.box.classList.toggle("current",side===current);
+      const value=(card.slot.value||"Off").split("/").pop().replace(/\.safetensors$/i,"");
+      if(btn.lastChild.textContent!==value)btn.lastChild.textContent=btn.title=value;
+    }
+  }
   const hint=panel.querySelector(".kr-hint");
   function mode(){
     const input=[...root.querySelectorAll("#wangp-prompt-advanced textarea,#wangp-prompt-wizard textarea")].find(t=>t.getClientRects().length);
@@ -135,17 +191,21 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
     const selector=choices.find(el=>el.getClientRects().length)||choices.find(el=>
       el.closest('[role="tabpanel"]')===input?.closest('[role="tabpanel"]'));
     const choice=selector?.value||"";
-    if(!choice&&promptUnits(text,"PG").bad&&!promptUnits(text,"G").bad)
-      return {input,text,...promptUnits(text,"G")};
+    if(!choice&&promptUnits(text,"PG",getState()?.trio).bad&&!promptUnits(text,"G",getState()?.trio).bad)
+      return {input,text,...promptUnits(text,"G",getState()?.trio)};
     const kind=/^All the lines/i.test(choice)?"FG":/^Each new line/i.test(choice)?"G":"PG";
-    return {input,text,...promptUnits(text,kind)};
+    return {input,text,...promptUnits(text,kind,getState()?.trio)};
   }
   const swap=document.createElement("button");
   swap.type="button";
   swap.textContent="⇄ Swap characters";
   swap.title="Swap adapters, strengths and character descriptions. Keep boxes in place.";
   swap.style.cursor="pointer";
-  bar.append(swap);
+  const swapPair=document.createElement("select");
+  swapPair.setAttribute("aria-label","Characters to swap");
+  swapPair.hidden=true;
+  for(const pair of ["Left / Right","Left / Center","Center / Right"])swapPair.add(new Option(pair,pair));
+  bar.append(swapPair,swap);
   const feedback=document.createElement("small");
   feedback.setAttribute("role","status");
   bar.after(feedback);
@@ -160,10 +220,11 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
       const {input,text,marked,bad,units}=mode();
       if(turbo&&!input)throw Error("Main prompt unavailable.");
       if(turbo&&bad)throw Error(bad);
-      const updated=turbo&&marked?swapSections(text,units):text;
-      const pair=["Left","Right"].map(side=>cards.find(c=>c.side===side));
+      const sides=getState().trio?swapPair.value.split(" / "):["Left","Right"];
+      const updated=turbo&&marked?swapSections(text,units,...sides):text;
+      const pair=sides.map(side=>cards.find(c=>c.side===side));
       const values=pair.map(c=>{
-        if(!c||!sliderFor(c.side))throw Error("Character controls unavailable.");
+        if(!c||(c.side!=="Center"&&!sliderFor(c.side)))throw Error("Character controls unavailable.");
         return c.snapshot();
       });
       pair.forEach((card,i)=>card.restore(values[1-i]));
@@ -171,7 +232,7 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
         input.value=updated;
         input.dispatchEvent(new Event("input",{bubbles:true}));
       }
-      swapFields(values[1].adapters,values[0].adapters);
+      swapFields(values[1].adapters,values[0].adapters,...sides.map(s=>s.toLowerCase()));
       pair.forEach(card=>renderExtras(card,true));
       feedback.textContent=turbo?"Swapped characters · "+units.filter(u=>u.tags.length).length+" marked requests. Boxes unchanged.":"Swapped adapters and strengths. Check triggers in the Raw prompt.";
     }catch(e){feedback.textContent=e.message}
@@ -327,7 +388,7 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
       cards.forEach(card=>{fill(card);card.load();renderExtras(card,true)});
     }catch(e){
       status.textContent="Refresh failed. Enter a relative LoRA path or Off. "+e.message;
-      for(const card of cards)card.slot.closest(".row,.gradio-row").classList.remove("kr-native");
+      for(const card of cards)card.slot.closest(".row,.gradio-row")?.classList.remove("kr-native");
     }
     finally{refresh.disabled=false}
   };
@@ -341,16 +402,42 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
     for(const el of [trigger,power,select,apply,save])el.style.cssText+=";box-sizing:border-box;padding:6px;border:1px solid var(--border-color-primary,#888);border-radius:6px;color:inherit;background:var(--background-fill-secondary)";
     trigger.style.width=power.style.width="100%";
     apply.style.cursor=save.style.cursor="pointer";
+    const center=side==="Center";
     const old=slot.style.display;
     slot.style.display="none";
     const row=slot.closest(".row,.gradio-row");
-    row.classList.add("kr-native");
+    if(!center)row.classList.add("kr-native");
+    box.dataset.side=side;
+    power.parentElement.firstChild.textContent="Saved strength";
     box.className="kr-card";
     const head=document.createElement("strong");
     head.textContent=side+" character";
     box.prepend(head);
-    const prompt=prompts.firstElementChild;
-    if(turbo&&prompt)box.append(prompt);
+    const prompt=prompts.querySelector('[data-prompt="'+side.toLowerCase()+'"]');
+    {
+      const label=document.createElement("label");
+      label.className="kr-active-strength";
+      label.hidden=!center&&!getState().trio;
+      label.textContent="Active strength";
+      const input=document.createElement("input");
+      input.type="number";input.min=0;input.max=2;input.step=.05;
+      input.value=center?(getState().k2_center_strength??1):(sliderFor(side)?.value??1);
+      input.onchange=()=>{
+        const n=input.valueAsNumber;
+        if(Number.isFinite(n)&&n>=0&&n<=2){
+          if(center){getState().k2_center_strength=n;commit()}
+          else{
+            const slider=sliderFor(side);
+            if(slider){slider.value=n;for(const type of ["input","change"])slider.dispatchEvent(new Event(type,{bubbles:true}))}
+          }
+        }
+        input.value=center?(getState().k2_center_strength??1):(sliderFor(side)?.value??1);
+      };
+      label.append(input);box.append(label);
+      slot.strength=input;
+      if(center)slot.oninput=()=>{getState().k2_center=slot.value;commit()};
+    }
+    if(turbo&&prompt){prompt.hidden=false;box.append(prompt)}
     const stack=document.createElement("section");stack.className="kr-stack";
     const stackTitle=document.createElement("div");stackTitle.className="kr-stack-title";
     const stackLabel=document.createElement("span");stackLabel.textContent="Additional LoRAs";
@@ -360,9 +447,9 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
     stack.append(stackTitle,extraRows);box.append(stack);
     grid.append(box);
     let serial=0,dirty=false;
-    const card={slot,select,box,extraRows,addExtra,remove(){serial++;row.classList.remove("kr-native");if(prompt)prompts.append(prompt);box.remove();slot.style.display=old}};
+    const card={slot,select,box,extraRows,addExtra,remove(){serial++;row?.classList.remove("kr-native");if(prompt)prompts.append(prompt);box.remove();slot.style.display=old}};
     card.side=side;
-    card.snapshot=()=>({name:slot.value||"Off",strength:sliderFor(side).value,adapters:readExtras(side),
+    card.snapshot=()=>({name:slot.value||"Off",strength:center?(getState().k2_center_strength??1):sliderFor(side).value,adapters:readExtras(side),
       word:trigger.value,power:power.value,source:info.textContent,dirty,
       pending:trigger.disabled&&slot.value!=="Off"});
     card.restore=value=>{
@@ -370,9 +457,14 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
       card.name=slot.value=value.name;
       slot.dispatchEvent(new Event("input",{bubbles:true}));
       fill(card);
-      const slider=sliderFor(side);
-      slider.value=value.strength;
-      for(const type of ["input","change"])slider.dispatchEvent(new Event(type,{bubbles:true}));
+      if(center){
+        getState().k2_center=value.name;
+        getState().k2_center_strength=Number(value.strength);
+      }else{
+        const slider=sliderFor(side);
+        slider.value=value.strength;
+        for(const type of ["input","change"])slider.dispatchEvent(new Event(type,{bubbles:true}));
+      }
       trigger.value=value.word;
       power.value=value.power;
       info.textContent=value.source;
@@ -459,7 +551,8 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
         const error=applyWord(side,trigger.value.trim());
         if(error){info.textContent=error;return}
       }
-      if(raw){
+      if(raw&&center){slot.strength.value=raw;slot.strength.onchange()}
+      else if(raw){
         const label=[...scope.querySelectorAll("label")].find(l=>l.textContent.includes(side+" strength"));
         const slider=label?.closest(".block")?.querySelector("input[type=range]")||label?.querySelector("input[type=range]");
         if(!slider){info.textContent="Set the strength manually.";return}
@@ -481,7 +574,16 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
       if(hint.textContent!==note)hint.textContent=note;
     }
     for(const card of [...cards]){
-      if(!card.box.isConnected||!card.slot.closest("label")?.textContent.includes("character LoRA")){
+      if(card.side!=="Center"){
+        card.slot.strength.parentElement.hidden=!getState().trio;
+        const slider=sliderFor(card.side);
+        if(slider&&root.activeElement!==card.slot.strength)card.slot.strength.value=slider.value;
+      }
+      if(card.side==="Center"){
+        card.slot.value=getState().k2_center||"Off";
+        if(root.activeElement!==card.slot.strength)card.slot.strength.value=getState().k2_center_strength??1;
+      }
+      if(!card.box.isConnected||card.side!=="Center"&&!card.slot.closest("label")?.textContent.includes("character LoRA")){
         card.remove();cards.splice(cards.indexOf(card),1);
         continue;
       }
@@ -490,13 +592,20 @@ function characterManager(field, panel, turbo, prompts, insertTrigger, swapField
       }
       card.refreshExtras();card.refreshOff();
     }
-    if(cards.length<2){
+    if(cards.filter(c=>c.side!=="Center").length<2){
       for(const side of ["Left","Right"]){
         const slot=[...scope.querySelectorAll("textarea")].find(t=>t.closest("label")?.textContent.includes(side+" character LoRA"));
         if(slot&&!cards.some(c=>c.slot===slot))attach(slot,side);
       }
     }
+    if(getState()?.trio&&!cards.some(c=>c.side==="Center")){
+      const slot=document.createElement("input");
+      slot.value=getState().k2_center||"Off";
+      attach(slot,"Center");
+      current="Center";
+    }
+    renderTabs();
   }
   refresh.click();
-  return {update,remove(){active=false;cards.forEach(c=>c.remove());cards.length=0}};
+  return {update,remove(){restoreRows();active=false;cards.forEach(c=>c.remove());cards.length=0}};
 }

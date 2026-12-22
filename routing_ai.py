@@ -30,7 +30,11 @@ def rewrite(scene, words, enhance=None):
             return text, UNCHANGED if text == scene else "Smart + AI (cached)"
     # Never hold the cache lock while the interactive enhancer waits for the GPU.
     try:
-        result = (enhance or in_process.enhance)([scene], INSTRUCTIONS, 384, 0)
+        positions=("left","center","right") if len(words)==3 else ("left","right")
+        instructions=INSTRUCTIONS
+        if len(words)==3:
+            instructions=instructions.replace("two characters","three characters").replace("'on the left'", "'on the left', 'in the center'")
+        result = (enhance or in_process.enhance)([scene], instructions, 384, 0)
     except Exception as exc:
         if isinstance(exc, (InterruptedError, MemoryError)) or any(
                 s in type(exc).__name__.lower() for s in ("cancel","interrupt","outofmemory")):
@@ -41,8 +45,8 @@ def rewrite(scene, words, enhance=None):
     if text and text == " ".join(scene.split()):
         # Keep line breaks and the exact Smart text on a formatting-only echo.
         text = scene
-    elif (not 25 <= len(text) <= 2200 or re.search(r"\[L\]|\[R\]|<think|\x60\x60\x60",text,re.I)
-            or not all(re.search(r"\b"+side+r"\b",text,re.I) for side in ("left","right"))
+    elif (not 25 <= len(text) <= 2200 or re.search(r"\[C\]|\[L\]|\[R\]|<think|\x60\x60\x60",text,re.I)
+            or not all(re.search(r"\b"+side+r"\b",text,re.I) for side in positions)
             or any(re.search(r"(?<!\w)"+re.escape(w)+r"(?!\w)",text,re.I) for w in words)):
         return scene, "Smart fallback: invalid AI response"
     with _lock:

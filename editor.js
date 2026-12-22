@@ -4,14 +4,22 @@
   const css=document.createElement("style");
   css.textContent="#kr-draft-bridge{display:none!important}";
   (document.querySelector("gradio-app")?.shadowRoot||document.head).append(css);
-  const colors = ["#287fe5", "#df7024"];
+
   /* CHARACTER_MANAGER */
+  const defaultBoxes=three=>three?[[0,0,1/3,1],[1/3,0,2/3,1],[2/3,0,1,1]]:[[0,0,.5,1],[.5,0,1,1]];
   function suggestBoxes({faces},prevent){
-    if(faces.length!==2)return null;
+    if(faces.length!==2&&faces.length!==3)return null;
+    if(faces.length===3)faces=[...faces].sort((a,b)=>a[0]+a[2]/2-b[0]-b[2]/2);
     const centers=faces.map(([x,y,w,h])=>[x+w/2,y+h/2]);
     const boxes=faces.map(([x,y,w,h])=>[x-.42*w,y-.42*h,x+1.42*w,y+2.35*h]
       .map(v=>Math.min(1,Math.max(0,v))));
-    if(prevent){
+    if(prevent&&faces.length===3){
+      for(let i=0;i<2;i++){
+        const mid=(centers[i][0]+centers[i+1][0])/2;
+        boxes[i][2]=Math.min(boxes[i][2],mid);
+        boxes[i+1][0]=Math.max(boxes[i+1][0],mid);
+      }
+    }else if(prevent){
       const separation=i=>Math.abs(centers[0][i]-centers[1][i])/(faces[0][2+i]+faces[1][2+i]);
       const axis=separation(1)>separation(0)?1:0;
       const first=Number(centers[0][axis]>centers[1][axis]);
@@ -57,7 +65,7 @@
       const s=get();
       const prompt=[...root.querySelectorAll("#wangp-prompt-advanced textarea,#wangp-prompt-wizard textarea")].find(t=>t.getClientRects().length);
       return JSON.stringify([prompt?.value,root.querySelector("#wangp-resolution input")?.value,
-        buttons.map(b=>b.textContent),s.adapters,s.method,s.fusion,s.k2_left_prompt,s.k2_right_prompt,s.framing,s.smartRouting,s.leftTrigger,s.rightTrigger]);
+        buttons.map(b=>b.dataset.adapter),s.adapters,s.trio,s.k2_center,s.k2_center_strength,s.k2_center_prompt,s.centerTrigger,s.method,s.fusion,s.k2_left_prompt,s.k2_right_prompt,s.framing,s.smartRouting,s.leftTrigger,s.rightTrigger]);
     }
     const stale=()=>signature!==fingerprint()||(seedValue()!=null&&Number(seedValue())!==seed);
     function status(){
@@ -66,7 +74,7 @@
       make.disabled=busy;
       steps.disabled=busy;
       steps.value=String(get().previewSteps??4);
-      suggest.disabled=!valid||data.faces.length!==2;
+      suggest.disabled=!valid||data.faces.length!==get().boxes.length;
       remove.disabled=!image&&!busy;
       for(const b of [make,suggest,remove])b.style.opacity=b.disabled?".5":"1";
       if(busy)return;
@@ -78,17 +86,17 @@
       for(const [x,y,w,h] of data.faces){
         const u=x+w/2,v=y+h/2;
         const hits=s.boxes.map(([l,t,r,b])=>u>l&&u<r&&v>t&&v<b);
-        if(hits.every(Boolean))warnings.push("Shared face center. Priority goes to "+(s.priority?"right":"left")+".");
-        if(!hits.some(Boolean))warnings.push("Face outside both boxes.");
+        if(hits.filter(Boolean).length>1)warnings.push("Shared face center. Check overlap priority.");
+        if(!hits.some(Boolean))warnings.push("Face outside all boxes.");
         if(hits.some(Boolean)){
-          const owner=hits.every(Boolean)?s.priority:hits.indexOf(true);
+          const owner=hits[s.priority]?s.priority:hits.indexOf(true);
           owners.add(owner);
           const [l,t,r,b]=s.boxes[owner];
           if(Math.min(u-l,r-u)<w*.2||Math.min(v-t,b-v)<h*.2)warnings.push("Face close to a boundary.");
         }
       }
-      if(data.faces.length!==2)warnings.push("Draw boxes manually. Suggestions need two detected faces.");
-      else if(owners.size!==2)
+      if(data.faces.length!==get().boxes.length)warnings.push("Draw boxes manually. Suggestions need one detected face per character.");
+      else if(owners.size!==s.boxes.length)
         warnings.push("A box has no face center.");
       note.textContent="Seed "+seed+" · "+data.steps+(data.steps===1?" step":" steps")+" · "+data.faces.length+" faces · "+(warnings.join(" ")||"One face center per box.");
     }
@@ -99,9 +107,9 @@
     }
     clear();
     remove.onclick=clear;
-    reset.onclick=()=>{get().boxes=[[0,0,.5,1],[.5,0,1,1]];save()};
+    reset.onclick=()=>{get().boxes=defaultBoxes(get().trio);save()};
     suggest.onclick=()=>{
-      if(!image||stale()||data.faces.length!==2)return;
+      if(!image||stale()||data.faces.length!==get().boxes.length)return;
       get().boxes=suggestBoxes(data,prevent.getAttribute("aria-checked")==="true");
       save();
     };
@@ -233,11 +241,12 @@
     if (turbo) {
 
       prompts.style.cssText="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr))";
-      for(const side of ["left","right"]){
+      for(const side of ["left","right","center"]){
         const key="k2_"+side+"_prompt";
         const label=document.createElement("label");
         label.style.minWidth="0";
-        label.textContent=(side==="left"?"Left":"Right")+" prompt";
+        label.dataset.prompt=side;label.hidden=side==="center";
+        label.textContent=side[0].toUpperCase()+side.slice(1)+" prompt";
         const input=document.createElement("textarea");
         input.rows=2;
         input.placeholder="Identity trigger";
@@ -283,7 +292,7 @@
       auto.setAttribute("aria-label","Auto Composition");
       auto.style.cssText="color:inherit;border:1px solid var(--border-color-primary,#aaa);border-radius:7px;padding:9px;cursor:pointer;text-align:left";
       const autoHelp=document.createElement("small");
-      autoHelp.textContent="Check both faces halfway through sampling and protect their regions. Retry at 75% if needed. No separate draft required.";
+      autoHelp.textContent="Check all faces halfway through sampling and protect their regions. Retry at 75% if needed. No separate draft required.";
       methodHelp.after(auto,autoHelp);
       const tools=document.createElement("details");
       tools.innerHTML='<summary style="cursor:pointer">Prompt routing</summary>';
@@ -323,7 +332,7 @@
       }
       }
       for(const [key,label,help] of [
-        ["soloFace","Individual face prompt (experimental)","Use a single-person prompt for each face crop. Both triggers must match. Keep face denoise at 0.50 or lower."]
+        ["soloFace","Individual face prompt (experimental)","Use a single-person prompt for each face crop. All triggers must match. Keep face denoise at 0.50 or lower."]
       ]){
         const button=auto.cloneNode(false),note=document.createElement("small");
         button.setAttribute("aria-label",label);
@@ -354,11 +363,14 @@
         method.value=unified?"unified":"classic";
         routing.hidden=unified;
         auto.hidden=autoHelp.hidden=!unified;
+        method.disabled=!!state.trio;
+        restore.hidden=!!state.trio;
+        methodHelp.textContent=state.trio?"Three characters use Unified Regional. Face refinement adds a separate pass per detected face.":"Batch size 1. Individual face refinement improves likeness and takes about twice as long.";
         auto.textContent="Auto Composition · "+(state.autoComposition?"✓ ON":"OFF");
         auto.setAttribute("aria-checked",String(!!state.autoComposition));
-        restore.hidden=!unified;
+        restore.hidden=!unified||!!state.trio;
         methodHelp.hidden=!unified;
-        hint.dataset.promptHelp=unified?"Describe clothing and actions by side in the scene. Use [L] triggerA [R] triggerB or the two character fields.":classicHint;
+        hint.dataset.promptHelp=state.trio?"Describe the scene from left to right. Use [L] triggerA [C] triggerB [R] triggerC or fill all three character prompts.":unified?"Describe clothing and actions by side in the scene. Use [L] triggerA [R] triggerB or the two character fields.":classicHint;
         hint.textContent=hint.dataset.promptHelp;
       });
       for (const [key,title,value,max] of [["boost","Early attention boost",0.5,3],["body","Body denoise",0.3,1],["face","Face denoise",0.4,1],["scale","Detail LoRA multiplier",0.7,2],["preview","Output mask overlay",0,0]]) {
@@ -451,10 +463,17 @@
         row.append(name,el);
         section.append(row);
         sync.push(()=>{
+          if(key==="batchFaces"){
+            el.disabled=!state.face||!!state.body||!!state.debug||!!state.preview;
+            row.title="Enable face denoise only. Uses 640 px crops and a separate seed per face.";
+          }
           if(key==="fusion")section.hidden=state.method!=="unified";
           if(["firstConfidence","retryConfidence","adapt","shift"].includes(key))
             row.style.display=state.method==="unified"&&!(key.endsWith("Confidence")&&state.autoComposition)?"none":"flex";
-          if(["leftScale","rightScale","leftFace","rightFace","detector"].includes(key))
+          if(key.startsWith("center"))row.hidden=!state.trio;
+          if(key.endsWith("Face")&&el.querySelector('option[value=third]'))
+            el.querySelector('option[value=third]').hidden=!state.trio;
+          if(["leftScale","centerScale","rightScale","leftFace","centerFace","rightFace","detector"].includes(key))
             el.disabled=!state.face&&!state.preview&&!state.autoComposition&&state.method==="unified";
         });
       };
@@ -472,12 +491,13 @@
       spatial("shift","Maximum shift",.04,.17,0,.01);
       spatial("framing","Box framing hints",0,onOff);
       const face=group("Face assignment","Use Output mask overlay to check face numbers from left to right. Multipliers stack with Detail LoRA multiplier.");
+      face("batchFaces","Batch faces (experimental)",0,onOff);
       face("detector","Detector","auto",[["auto","OpenCV"],["yolo","YOLOv8 → OpenCV"]]);
       face("firstConfidence","First confidence",.65,1,.05,.01);
       face("retryConfidence","Retry confidence",.75,1,.05,.01);
-      for(const side of ["left","right"]){
-        const label=side==="left"?"Left":"Right";
-        face(side+"Face",label+" face","auto",[["auto","Auto"],["first","Face 1"],["second","Face 2"],["skip","Skip"]]);
+      for(const side of ["left","center","right"]){
+        const label=side[0].toUpperCase()+side.slice(1);
+        face(side+"Face",label+" face","auto",[["auto","Auto"],["first","Face 1"],["second","Face 2"],["third","Face 3"],["skip","Skip"]]);
         face(side+"Scale",label+" face multiplier",1,2,0,.05);
       }
       const extra=group("Body & diagnostics","Silhouettes use local YOLO segmentation or GrabCut. Debug saves unmasked originals, crops and differences locally in krea_regions_debug.");
@@ -491,7 +511,8 @@
       const W=canvas.width,H=canvas.height;
       ctx.fillStyle="#192232";ctx.fillRect(0,0,W,H);
       draft?.paint(ctx,W,H);
-      for(const i of [1-selected,selected]){
+      const colors=state.trio?["#287fe5","#119779","#df7024"]:["#287fe5","#df7024"];
+      for(const i of [...state.boxes.keys()].sort((a,b)=>(a===selected)-(b===selected))){
         const [x,y,r,b]=state.boxes[i].map((v,j)=>v*(j%2?H:W));
         buttons[i].style.borderColor=colors[i];
         buttons[i].style.fontWeight=i===selected?"bold":"normal";
@@ -501,6 +522,9 @@
         if(i===selected)for(const a of [x,r])for(const c of [y,b])ctx.fillRect(a-5,c-5,10,10);
       }
     }
+    const third=document.createElement("button");
+    third.type="button";third.style.cssText=buttons[0].style.cssText;
+    buttons[1].after(third);buttons.push(third);
     buttons.forEach((b,i)=>b.onclick=()=>{selected=i;draw()});
     const clamp=(x,a=0,b=1)=>Math.min(b,Math.max(a,x));
     function point(e){
@@ -536,11 +560,12 @@
         sync.forEach(fn=>fn());
         save();
       }
-    },(left,right)=>{
-      state.adapters={left,right};
-      [state.leftTrigger,state.rightTrigger]=[state.rightTrigger,state.leftTrigger];
-      [state.k2_left_prompt,state.k2_right_prompt]=[state.k2_right_prompt,state.k2_left_prompt];
-      [state.leftScale,state.rightScale]=[state.rightScale,state.leftScale];
+    },(first,second,a,b)=>{
+      state.adapters={...state.adapters,[a]:first,[b]:second};
+      for(const side of [a,b])delete state.adapters[side[0].toUpperCase()+side.slice(1)];
+      for(const key of [s=>s+"Trigger",s=>"k2_"+s+"_prompt",s=>s+"Scale"]){
+        [state[key(a)],state[key(b)]]=[state[key(b)],state[key(a)]];
+      }
       sync.forEach(fn=>fn());
       save();
     },()=>state,save);
@@ -551,12 +576,12 @@
     const picker=presets.querySelector("select"),name=presets.querySelector("input"),note=presets.querySelector("small");
     const [load,remove,store]=presets.querySelectorAll("button");
     for(const el of presets.querySelectorAll("input,button,select"))el.style.cssText+=";min-width:0;padding:7px;border-radius:6px;border:1px solid var(--border-color-primary,#aaa);background:var(--background-fill-secondary);color:inherit";
-    const storageKey="krea-regions.compositions.v1."+(turbo?"turbo":"raw");
+    const storageKey=()=>"krea-regions.compositions.v1."+(turbo?"turbo":"raw")+(state.trio?".trio":"");
     const keys=["layout","boxes","priority","skirt","smooth",...(turbo?["k2_mode","adapt","shift","framing","autoComposition","previewSteps"]:[])];
     function handle(fn){
       return ()=>{
         try{
-          const items=new Map(JSON.parse(localStorage.getItem(storageKey)||"[]"));
+          const items=new Map(JSON.parse(localStorage.getItem(storageKey())||"[]"));
           const selected=fn(items)||picker.value;
           picker.replaceChildren();
           for(const [key,item] of items)picker.add(new Option(key+" · "+item.ratio,key));
@@ -573,7 +598,7 @@
       if(items.has(key)&&!confirm("Replace this composition?"))return;
       const data=Object.fromEntries(keys.map(k=>[k,state[k]]));
       items.set(key,{data,ratio:(aspect||1).toFixed(3)});
-      localStorage.setItem(storageKey,JSON.stringify([...items]));
+      localStorage.setItem(storageKey(),JSON.stringify([...items]));
       name.value="";
       note.textContent="Saved in this browser.";
       return key;
@@ -591,10 +616,71 @@
     remove.onclick=handle(items=>{
       if(!confirm("Delete this composition?"))return;
       items.delete(picker.value);
-      localStorage.setItem(storageKey,JSON.stringify([...items]));
+      localStorage.setItem(storageKey(),JSON.stringify([...items]));
       note.textContent="Deleted.";
     });
-    layoutTitle.before(presets);
+    const perf=document.createElement("details");
+    perf.style.cssText=presets.style.cssText;
+    perf.innerHTML='<summary style="cursor:pointer;font-weight:600">Performance</summary><small>Last completed regional request on this server. Excludes queue, initial model load and saving.</small><div role="status"></div><button type="button" style="padding:5px 0;text-decoration:underline">Refresh timings</button>';
+    const stats=perf.querySelector("div"),refresh=perf.querySelector("button");
+    refresh.onclick=async()=>{
+      if(refresh.disabled)return;
+      refresh.disabled=true;
+      try{
+        const res=await fetch(new URL("krea_regions/performance",document.baseURI),{cache:"no-store"});
+        if(!res.ok)throw Error();
+        const data=await res.json(),s=data.seconds;
+        if(!s){stats.textContent="No regional generation yet.";return}
+        stats.textContent=data.width+" x "+data.height+" / "+data.steps+" steps / "+data.characters+" slots";
+        for(const [title,value] of [["Setup",s.prepare+s.hooks],["Load adapters",s.load_adapters],["Transfer to GPU",s.stage],["Base pipeline",s.base_pipeline],["Finishing",s.finish],["Total",s.total]]){
+          const row=document.createElement("div");
+          row.style.cssText="display:flex;justify-content:space-between;gap:6px;font-variant-numeric:tabular-nums";
+          row.textContent=title;
+          const time=document.createElement("strong");
+          time.textContent=value.toFixed(2)+" s";
+          row.append(time);stats.append(row);
+        }
+        if(data.adapter_mib!=null)stats.append("GPU: "+data.staged_mib+" / "+data.adapter_mib+" MiB across "+data.unique_adapters+" LoRAs");
+      }catch{stats.textContent="Timing data unavailable."}
+      finally{refresh.disabled=false}
+    };
+    perf.ontoggle=()=>{if(perf.open)refresh.click()};
+    layoutTitle.before(presets,perf);
+    const count=document.createElement("select");
+    count.setAttribute("aria-label","Character count");
+    count.add(new Option("2 characters","2"));
+    count.add(new Option("3 characters","3"));
+    count.style.cssText="padding:6px;border-radius:6px;background:var(--background-fill-secondary);color:inherit;border:1px solid var(--border-color-primary,#aaa)";
+    panel.querySelector(".kr-bar").prepend(count);
+    const compositionKeys=["layout","boxes","priority","face","body","method","autoComposition","k2_mode","leftFace","rightFace","centerFace"];
+    count.onchange=()=>{
+      const three=count.value==="3";
+      const snapshot=Object.fromEntries(compositionKeys.map(k=>[k,state[k]??null]));
+      const saved=state[three?"threeSettings":"twoSettings"];
+      state[three?"twoSettings":"threeSettings"]=snapshot;
+      state.trio=three;
+      const next=saved||{layout:"split",boxes:defaultBoxes(three),priority:0,method:"unified",face:0,body:0,k2_mode:"fixed",autoComposition:false};
+      for(const k of compositionKeys){
+        if(next[k]==null)delete state[k];else state[k]=next[k];
+      }
+      if(three)state.method="unified";
+      selected=0;drag=null;
+      sync.forEach(fn=>fn());manager.update();save();
+    };
+    sync.push(()=>{
+      const three=!!state.trio;
+      count.value=three?"3":"2";
+      const labels=three?["Left","Center","Right"]:["Left","Right"];
+      if(selected>=labels.length)selected=0;
+      third.hidden=!three;
+      for(const item of layout.options)item.disabled=three&&!["split","boxes"].includes(item.value);
+      layout.value=state.layout;
+      priority.replaceChildren(...labels.map((name,i)=>new Option((i+1)+" / "+name,String(i))));
+      priority.value=String(state.priority??0);
+      for(const el of panel.querySelectorAll('[data-prompt=center]'))el.hidden=!three;
+      if(presets.open&&presets.dataset.key!==storageKey())list();
+      presets.dataset.key=storageKey();
+    });
     const fold=accordion(field,turbo);
     return {field,panel,turbo,remove(){draft?.clear();manager.remove();fold.clear();panel.remove();field.style.display=previous},update(){
       fold.update();
@@ -602,10 +688,11 @@
       const res=root.querySelector("#wangp-resolution input")?.value?.match(/(\d{2,5})\s*[x×]\s*(\d{2,5})/i);
       const labels=[...root.querySelectorAll("label")];
       buttons.forEach((btn,i)=>{
-        const side=i?"Right":"Left";
+        const side=(state?.trio?["Left","Center","Right"]:["Left","Right"])[i];
+        if(!side)return;
         const find=key=>labels.find(l=>l.textContent.includes(side+" "+key));
-        const name=find("character LoRA")?.querySelector("textarea")?.value?.split("/").pop();
-        const strength=find("strength")?.closest(".block")?.querySelector("input[type=range]")?.value;
+        const name=side==="Center"?state.k2_center?.split("/").pop():find("character LoRA")?.querySelector("textarea")?.value?.split("/").pop();
+        const strength=side==="Center"?(state.k2_center_strength??1):find("strength")?.closest(".block")?.querySelector("input[type=range]")?.value;
         const extras=state?.adapters?.[side]??state?.adapters?.[side.toLowerCase()]??[];
         const active=extras.filter(x=>x.name&&x.name!=="Off"&&Number(x.strength)!==0);
         const main=name&&name!=="Off"&&Number(strength)!==0;
@@ -613,8 +700,9 @@
         const count=active.length+Number(!!main);
         const title=(i+1)+" · "+side+" · "+(first?first+" × "+(main?strength:active[0].strength):"Off")+
           (count>1?" + "+(count-1):"");
-        if(btn.textContent!==title)btn.textContent=title;
-        btn.title=find("prompt")?.querySelector("textarea")?.value||title;
+        const caption=state?.trio?(i+1)+" / "+side:title;
+        if(btn.textContent!==caption)btn.textContent=caption;
+        btn.dataset.adapter=title;btn.title=title;
         btn.style.overflowWrap="anywhere";
       });
       const ratio=res?+res[1]/+res[2]:1;
@@ -624,6 +712,7 @@
       canvas.width=Math.round(540*Math.min(1,ratio));canvas.height=Math.round(540*Math.min(1,1/ratio));
       last=field.value;
       state={boxes:[[0,0,.5,1],[.5,0,1,1]],priority:0,...(last.startsWith("{")?JSON.parse(last):{layout:last||"hug"})};
+      if(state.trio&&state.boxes?.length!==3)state.boxes=defaultBoxes(true);
       manager.update();
       layout.value=state.layout;priority.value=state.priority;
       sync.forEach(fn=>fn());draw();

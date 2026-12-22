@@ -1,4 +1,4 @@
-"""Regional layout and optional sequential Turbo detail passes."""
+"""Regional layout and optional Turbo detail passes."""
 import json
 import math
 from pathlib import Path
@@ -9,20 +9,24 @@ def options(raw):
     data = json.loads(raw) if raw.strip().startswith("{") else {"layout": raw}
     if data.get("layout") not in ("hug","split","left40","left60","boxes"):
         raise ValueError("Choose a Krea region layout.")
+    if data.get("trio") and data["layout"] not in ("split","boxes"):
+        raise ValueError("Choose Side by side or Custom boxes for three characters.")
     for key, default, limit in (("boost",0,3),("face",0,1),("body",0,1),("scale",.7,2),
                                 ("shift",.04,.17),("adapt",.5,1),("smooth",.065,.2),("skirt",0,.5),
-                                ("leftScale",1,2),("rightScale",1,2),
+                                ("centerScale",1,2),("leftScale",1,2),("rightScale",1,2),
                                 ("firstConfidence",.65,1),("retryConfidence",.75,1)):
         data[key] = float(data.get(key,default))
         if not 0 <= data[key] <= limit:
             raise ValueError("Invalid regional " + key)
+    if data.get("batchFaces",0) not in (0,1):
+        raise ValueError("Batch faces must be on or off.")
     if data["layout"] == "boxes":
         boxes = data["boxes"]
-        if len(boxes)!=2 or data.get("priority",0) not in (0,1):
-            raise ValueError("Select two Krea regions and one overlap priority.")
+        if len(boxes)!=(3 if data.get("trio") else 2) or data.get("priority",0) not in range(len(boxes)):
+            raise ValueError("Select one box per character and one overlap priority.")
         for x,y,r,b in boxes:
             if not (0 <= x < r <= 1 and 0 <= y < b <= 1):
-                raise ValueError("Draw both regions inside the canvas.")
+                raise ValueError("Draw all regions inside the canvas.")
     return data
 
 
@@ -45,8 +49,19 @@ def box_masks(h,w,opts,device):
             inside = torch.minimum(-dx*w,-dy*h).clamp_min(0)
             gaps.append(gap)
             weights.append(((inside+border-gap)/max(.01,border+min(short*.3,opts["smooth"]*min(w,h)))).clamp(0,1))
+        if len(gaps)==3:
+            order=sorted(range(3),key=lambda i:i!=winner)
+            owner=torch.stack([gaps[i] for i in order]).argmin(0)
+            return [(value*(owner==order.index(i))).reshape(-1,1).bfloat16() for i,value in enumerate(weights)]
         owner = gaps[0] <= gaps[1] if winner==0 else gaps[0] < gaps[1]
         return [(value*valid).reshape(-1,1).bfloat16() for value,valid in zip(weights,(owner,~owner))]
+    if len(distances)==3:
+        claimed=distances[winner]
+        for i in range(3):
+            if i!=winner:
+                distances[i]=torch.minimum(distances[i],-claimed)
+                claimed=torch.maximum(claimed,distances[i])
+        return [(d/.04).clamp(0,1).reshape(-1,1).bfloat16() for d in distances]
     distances[1-winner] = torch.minimum(distances[1-winner],-distances[winner])
     return [(d/.04).clamp(0,1).reshape(-1,1).bfloat16() for d in distances]
 
@@ -130,7 +145,7 @@ def faces(image, masks, opts, report, threshold=None):
         candidates=kept
     # Count distinct faces before filtering by region or choosing a pair.
     report["valid_face_count"]=len(candidates)
-    report["ambiguous"]=len(candidates)>2
+    report["ambiguous"]=len(candidates)>len(masks)
     if intermediate:
         for candidate in candidates:
             if max(candidate[4])<.35:
@@ -138,23 +153,24 @@ def faces(image, masks, opts, report, threshold=None):
         candidates=[c for c in candidates if max(c[4])>=.35]
     candidates.sort(key=lambda c:c[0]+c[2]/2)
     report["detections"]=candidates
-    result=[None,None]
-    for side in range(2):
-        choice=opts.get(("leftFace","rightFace")[side],"auto")
+    labels=("left","center","right") if len(masks)==3 else ("left","right")
+    result=[None]*len(masks)
+    for side in range(len(masks)):
+        choice=opts.get(labels[side]+"Face","auto")
         if choice=="skip":
             continue
-        if choice in ("first","second"):
-            index=int(choice=="second")
+        if choice in ("first","second","third"):
+            index=("first","second","third").index(choice)
             if index<len(candidates) and (not intermediate or candidates[index][4][side]>.28):
                 result[side]=candidates[index][:4]
             continue
-        eligible=[c for c in candidates if c[4][side]>.28 and c[4][side]-c[4][1-side]>.10]
+        eligible=[c for c in candidates if c[4][side]>.28 and c[4][side]-max(v for j,v in enumerate(c[4]) if j!=side)>.10]
         if len(eligible)>1:
             report["ambiguous"]=True
         if len(eligible)==1:
             result[side]=eligible[0][:4]
-    if result[0] and result[0]==result[1]:
-        result=[None,None]
+    if any(box and result.count(box)>1 for box in result):
+        result=[None]*len(masks)
         report["conflict"]=True
     report["assigned"]=result
     return result
@@ -166,7 +182,7 @@ def face_masks(boxes,w,h):
     distances=[((x-l-a/2)/(.61*a))**2+((y-t-b/2)/(.61*b))**2
                if box else np.full((h,w),2,dtype=np.float32)
                for box in boxes for l,t,a,b in [box or (0,0,1,1)]]
-    return [np.where(d<distances[1-i],np.clip((1-d)*3,0,1),0).astype("float32")
+    return [np.where(d<np.minimum.reduce([v for j,v in enumerate(distances) if j!=i]),np.clip((1-d)*3,0,1),0).astype("float32")
             for i,d in enumerate(distances)]
 
 
@@ -193,12 +209,12 @@ def silhouettes(image,masks,report):
     report["segmentation"]="YOLOv8"
     from ultralytics import YOLO
     prediction=YOLO(str(path)).predict(image,classes=[0],device="cpu",verbose=False,retina_masks=True)[0]
-    selected=[[],[]]
+    selected=[[] for _ in masks]
     if prediction.masks is not None:
         for person in prediction.masks.data.cpu().numpy():
             scores=[float((person*m).sum()/max(1,person.sum())) for m in masks]
-            if max(scores)>.12 and abs(scores[0]-scores[1])>.04:
-                selected[int(scores[1]>scores[0])].append(person)
+            if max(scores)>.12 and max(scores)-sorted(scores)[-2]>.04:
+                selected[scores.index(max(scores))].append(person)
     report["silhouettes"]=[len(items) for items in selected]
     return [m*np.asarray(Image.fromarray((items[0]*255).astype("uint8")).filter(ImageFilter.GaussianBlur(4)))/255
             if len(items)==1 else np.zeros_like(m) for m,items in zip(masks,selected)]
@@ -215,6 +231,84 @@ def crop_budget(status):
     return (768 if free >= 1.5 else 512 if free >= 1 else 384 if free >= .75 else 0), free
 
 
+def _face_batch(model, jobs, layers, modules, p, strength):
+    """Run independent Turbo crops as batch rows, with VAE work serialized."""
+    import torch
+    import torch.nn.functional as F
+    from PIL import Image
+    from types import SimpleNamespace
+    from .plugin import bind, mlp
+
+    pipe = model.pipeline
+    count = len(jobs)
+    width = height = 640
+    from PIL import ImageOps
+    crops, masks = [], []
+    for job in jobs:
+        fitted = ImageOps.contain(job["crop"], (width,height), Image.Resampling.LANCZOS)
+        x,y = (width-fitted.width)//2,(height-fitted.height)//2
+        job["content"] = (x,y,x+fitted.width,y+fitted.height)
+        canvas = Image.new("RGB",(width,height))
+        canvas.paste(fitted,(x,y))
+        crops.append(canvas)
+        mask = Image.new("L",(width,height))
+        mask.paste(job["alpha"].resize(fitted.size).point(lambda v: 255 if v else 0),(x,y))
+        masks.append(mask)
+
+    class Batch:
+        def __getattr__(self, name):
+            return getattr(pipe, name)
+
+        def _encode_image_to_latents(self, image, *args, **kwargs):
+            return torch.cat([pipe._encode_image_to_latents(c,*args,**kwargs) for c in crops])
+
+        def _build_inpaint_mask(self, image, *args):
+            pairs = [pipe._build_inpaint_mask(m,*args) for m in masks]
+            return tuple(torch.cat(t) for t in zip(*pairs))
+
+        def _image_to_cpu_uint8(self, image, *args):
+            return torch.cat([pipe._image_to_cpu_uint8(c,*args) for c in crops])
+
+        def _decode_latents_to_cpu_uint8(self, latents):
+            return torch.cat([pipe._decode_latents_to_cpu_uint8(t) for t in latents.split(1)])
+
+    def projection(row, pair, multiplier):
+        a,b,weight = pair
+        def apply(module, inputs, output):
+            x = inputs[0]
+            if x.ndim < 3 or not x.shape[0] or x.shape[0] % count:
+                raise ValueError("Unsupported face batch projection")
+            # Layerwise text fusion folds the token axis into the batch.
+            step = x.shape[0] // count
+            span = slice(row*step,(row+1)*step)
+            output[span].add_(F.linear(F.linear(x[span],a.to(x)),b.to(x)),alpha=weight*multiplier)
+        return apply
+
+    with ExitStack() as stack:
+        # Preserve batch boundaries even when native FFN kernels flatten rows.
+        def feed_forward(self,*args,**kwargs):
+            proxy=SimpleNamespace(_routing=(SimpleNamespace(),0),gate=self.gate,up=self.up,down=self.down)
+            return mlp(proxy,*args,**kwargs)
+        patched=set()
+        for target,branches in layers.items():
+            for side,pair,enabled in branches:
+                if not enabled:
+                    continue
+                for row,job in enumerate(jobs):
+                    if side!=job["side"]:
+                        continue
+                    if ".mlp." in target:
+                        parent=modules[target.rsplit(".",1)[0]]
+                        if parent not in patched:
+                            bind(stack,parent,feed_forward)
+                            patched.add(parent)
+                    hook=projection(row,pair,job["multiplier"])
+                    stack.callback(modules[target].register_forward_hook(hook).remove)
+        return type(pipe).__call__(Batch(),[j["prompt"] for j in jobs],width=width,height=height,
+            steps=p["sampling_steps"],guidance=0,mu=1.15,seed=p["seed"],loras_slists=p["loras_slists"],
+            source_image=crops[0],image_mask=masks[0],denoising_strength=strength)
+
+
 def detail(result, model, generate, p, parts, route, layers, modules, names):
     opts = route.opts
     report = route.report
@@ -226,8 +320,10 @@ def detail(result, model, generate, p, parts, route, layers, modules, names):
     report["detail"] = passes = {}
     face_sides = {branch[0] for branches in layers.values() for branch in branches
                   if len(branch) == 2 or branch[2]}
+    labels=("left","center","right") if len(names)==3 else ("left","right")
+    colors=("#007aff","#10ac86","#ff832b") if len(names)==3 else ("#007aff","#ff832b")
     for kind in ("body","face"):
-        for i,side in enumerate(("left","right")):
+        for i,side in enumerate(labels):
             passes[kind+"_"+side] = "disabled" if not opts[kind] else (
                 "inactive adapter" if names[i] in (None,"Off","") else "not run")
     if not (opts["face"] or opts["body"] or opts.get("preview") or opts.get("debug")):
@@ -254,8 +350,9 @@ def detail(result, model, generate, p, parts, route, layers, modules, names):
         w,h = image.size
         masks = [np.asarray(Image.fromarray(m[-route.h*route.w:].reshape(route.h,route.w).float().cpu().numpy())
                             .resize((w,h),Image.Resampling.BILINEAR)) for m in route.weights]
-        for i in range(2):
-            masks[i] = np.where(masks[i] > masks[1-i],masks[i],0)
+        if len(masks)==2:
+            for i in range(2):
+                masks[i] = np.where(masks[i] > masks[1-i],masks[i],0)
         body_masks=masks
         if opts.get("silhouette") and (opts["body"] or opts.get("preview")):
             try:
@@ -274,16 +371,16 @@ def detail(result, model, generate, p, parts, route, layers, modules, names):
                 boxes=faces(image,masks,opts,report)
             except Exception as exc:
                 status(f"Face preview unavailable: {exc}")
-                boxes=[None,None]
-            for color,m in zip(("#007aff","#ff832b"),body_masks):
+                boxes=[None]*len(masks)
+            for color,m in zip(colors,body_masks):
                 image.paste(color,(0,0,w,h),Image.fromarray((m*135).astype("uint8")))
             draw=ImageDraw.Draw(image)
             for index,(x,y,a,b,_,confidence) in enumerate(report.get("detections",[]),1):
                 rect=(x,y,a,b)
-                side=boxes.index(rect) if rect in boxes else 2
-                color=("#007aff","#ff832b","#777777")[side]
+                side=boxes.index(rect) if rect in boxes else len(labels)
+                color=(*colors,"#777777")[side]
                 draw.rectangle((x,y,x+a,y+b),outline=color,width=4)
-                text=f"{index} · "+("Left","Right","Skip")[side]
+                text=f"{index} · "+(*labels,"skip")[side].title()
                 if confidence is not None:
                     text+=f" {confidence:.0%}"
                 draw.text((x+5,y+5),text,fill="white",stroke_width=2,stroke_fill="black",font_size=20)
@@ -291,7 +388,7 @@ def detail(result, model, generate, p, parts, route, layers, modules, names):
             for kind in ("body","face"):
                 if not opts[kind]:
                     continue
-                boxes = [None,None]
+                boxes = [None]*len(masks)
                 if kind == "face":
                     try:
                         status("Detecting faces")
@@ -303,9 +400,12 @@ def detail(result, model, generate, p, parts, route, layers, modules, names):
                         report["detector_error"] = type(exc).__name__
                         status(f"Skipping face detection. {exc}")
                         continue
+                batch = (kind=="face" and opts.get("batchFaces") and not debug
+                         and not opts["body"] and len(face_sides)>1 and p.get("seed") is not None and p["seed"]>=0)
+                jobs = []
                 for i,m in enumerate(body_masks if kind=="body" else masks):
                     started=time.perf_counter()
-                    key = kind+("_left" if i==0 else "_right")
+                    key = kind+"_"+labels[i]
                     if model.pipeline._interrupt:
                         return None
                     if names[i] in (None,"Off",""):
@@ -347,10 +447,17 @@ def detail(result, model, generate, p, parts, route, layers, modules, names):
                         passes[key] = "crop too narrow"
                         del crop,alpha
                         continue
-                    multiplier=opts["scale"]*(opts[("leftScale","rightScale")[i]] if kind=="face" else 1)
+                    multiplier=opts["scale"]*(opts[labels[i]+"Scale"] if kind=="face" else 1)
                     if not multiplier:
                         passes[key]="zero multiplier"
                         del crop,alpha
+                        continue
+                    prompt = parts[0]+" "+parts[i+1] if parts else p["input_prompt"]
+                    if kind=="face" and opts.get("_faceWords"):
+                        prompt = opts["_faceWords"][i]+", one person, natural facial detail, matching the original expression and lighting"
+                    if batch:
+                        jobs.append(dict(side=i,key=key,prompt=prompt,crop=crop,alpha=alpha,rect=rect,
+                                         multiplier=multiplier,free=free))
                         continue
                     def hook(a,b,strength):
                         def apply(module,inputs,output):
@@ -365,9 +472,6 @@ def detail(result, model, generate, p, parts, route, layers, modules, names):
                                 face_enabled=flags[0] if flags else True
                                 if side==i and (kind!="face" or face_enabled):
                                     stack.callback(modules[target].register_forward_hook(hook(*pair)).remove)
-                        prompt = parts[0]+" "+parts[i+1] if parts else p["input_prompt"]
-                        if kind=="face" and opts.get("_faceWords"):
-                            prompt = opts["_faceWords"][i]+", one person, natural facial detail, matching the original expression and lighting"
                         out = generate(model,seed=p["seed"],input_prompt=prompt,
                                        width=size[0],height=size[1],sampling_steps=p["sampling_steps"],
                                        input_frames=crop.resize(size,Image.Resampling.LANCZOS),
@@ -388,6 +492,38 @@ def detail(result, model, generate, p, parts, route, layers, modules, names):
                             value.save(debug/f"{key}-{suffix}.png")
                     del after,diff
                     del out,patch,crop,alpha,region
+                if jobs:
+                    if len(jobs)<2 or min(j["free"] for j in jobs)<3:
+                        report["batch_fallback"]="insufficient faces or RAM"
+                    else:
+                        try:
+                            status(f"Refining {len(jobs)} faces together")
+                            start=time.perf_counter()
+                            output=_face_batch(model,jobs,layers,modules,p,opts["face"])
+                            if output is None or model.pipeline._interrupt:
+                                return None
+                            if tuple(output.shape)!=(len(jobs),3,640,640):
+                                raise ValueError("Unexpected decoded batch shape")
+                            elapsed=round(time.perf_counter()-start,2)
+                            for job,tensor in zip(jobs,output):
+                                patch=Image.fromarray(tensor.permute(1,2,0).cpu().numpy()).crop(job["content"])
+                                crop=job["crop"]
+                                image.paste(patch.resize(crop.size,Image.Resampling.LANCZOS),job["rect"],job["alpha"])
+                                diff=ImageChops.difference(crop,image.crop(job["rect"]))
+                                changed=int(np.any(np.asarray(diff),axis=2).sum())
+                                passes[job["key"]]=dict(status="applied" if changed else "unchanged",
+                                    size=(640,640),denoise=opts["face"],changed_pixels=changed,multiplier=job["multiplier"])
+                            report["face_batch_seconds"]=elapsed
+                        except Exception as exc:
+                            if model.pipeline._interrupt:
+                                return None
+                            status(f"Face batch unavailable: {exc}")
+                            report["batch_fallback"]=type(exc).__name__
+                    if "batch_fallback" in report:
+                        from copy import copy
+                        retry=copy(route)
+                        retry.opts=dict(opts,batchFaces=False)
+                        return detail(result,model,generate,p,parts,retry,layers,modules,names)
             status(" · ".join(k+" "+(v if isinstance(v,str) else str(v["changed_pixels"])+" px") for k,v in passes.items() if v!="disabled") or "Masks saved")
         if debug:
             image.save(debug/"output.png")

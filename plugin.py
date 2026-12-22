@@ -1,6 +1,7 @@
 from contextlib import ExitStack
 from functools import wraps
 from pathlib import Path
+from time import perf_counter
 import json
 import math
 import re
@@ -34,6 +35,15 @@ def controls(turbo=True):
                                                        adapters={"left":[],"right":[]})) if turbo else "hug")
 
 
+def sides(opts):
+    return ("left","center","right") if opts.get("trio") else ("left","right")
+
+
+def combined(parts):
+    markers = "LCR" if len(parts)==4 else "LR"
+    return parts[0]+"".join(f" [{tag}] {text}" for tag,text in zip(markers,parts[1:]))
+
+
 def adapter_specs(cfg, opts=None):
     """Return active regional adapters, preserving the legacy one-per-side fields."""
     opts = opts if opts is not None else options(cfg.get("k2_layout") or "hug")
@@ -41,12 +51,13 @@ def adapter_specs(cfg, opts=None):
     if not isinstance(stacks, dict):
         raise ValueError("Regional adapters must be stored as a left/right list.")
     result = {}
-    for side in ("left", "right"):
+    for side in sides(opts):
         extra = stacks.get(side.title(), stacks.get(side, []))
         if not isinstance(extra, list) or len(extra) > MAX_ADAPTERS_PER_SIDE:
             raise ValueError(f"Use at most {MAX_ADAPTERS_PER_SIDE} extra LoRA slots per character.")
-        raw = [{"name": cfg.get("k2_"+side, "Off"),
-                "strength": cfg.get("k2_"+side+"_strength", 1.0), "face": True}]
+        primary = opts if side=="center" else cfg
+        raw = [{"name": primary.get("k2_"+side, "Off"),
+                "strength": primary.get("k2_"+side+"_strength", 1.0), "face": True}]
         raw.extend(extra)
         active, seen = [], set()
         for index, item in enumerate(raw):
@@ -125,11 +136,25 @@ def load_pairs(root, name, strength, modules, transformer, model_type):
         pairs[target] = (a, b, strength * alpha / a.shape[0])
     if not pairs:
         raise ValueError("No supported Krea 2 blocks in " + name)
-    print(f"[Krea Regions] {name}: {len(pairs)} regional pairs, {skipped} global pairs skipped, strength {strength}", flush=True)
+    print(f"[Krea Regions] {name}: {len(pairs)} regional pairs, {skipped} global pairs skipped", flush=True)
     return pairs
 
 
 def split_prompt(prompt, cfg):
+    if cfg.get("trio"):
+        fields = [cfg.get("k2_"+side+"_prompt") or "" for side in sides(cfg)]
+        if any(tag in prompt for tag in ("[L]","[C]","[R]")):
+            if re.findall(r"\[([LCR])\]",prompt)!=list("LCR"):
+                raise ValueError("Use [L] then [C] then [R] once per request.")
+            prompt,*fields=re.split(r"\[[LCR]\]",prompt)
+        elif not any(fields):
+            return None
+        parts=[t.strip() for t in (prompt,*fields)]
+        if not all(parts):
+            raise ValueError("Fill the shared scene and all three character prompts.")
+        return parts
+    if "[C]" in prompt:
+        raise ValueError("Add a center character before using [C].")
     fields = [(cfg.get("k2_"+side+"_prompt") or "").strip() for side in ("left", "right")]
     if "[L]" in prompt or "[R]" in prompt:
         if prompt.count("[L]") != 1 or prompt.count("[R]") != 1 or prompt.index("[L]") > prompt.index("[R]"):
@@ -150,8 +175,8 @@ def route_prompts(parts, opts, cfg, report, enhance=None):
         return parts
     common = parts[0].strip()
     words, descriptions = [], []
-    for side, text in zip(("left", "right"), parts[1:]):
-        name = cfg.get("k2_"+side, "Off")
+    for side, text in zip(sides(opts), parts[1:]):
+        name = (opts if side=="center" else cfg).get("k2_"+side, "Off")
         entry = opts.get(side+"Trigger") or {}
         word = ""
         if isinstance(entry, dict) and entry.get("name")==name:
@@ -162,16 +187,19 @@ def route_prompts(parts, opts, cfg, report, enhance=None):
             if path.is_relative_to(root) and path.suffix.lower()==".safetensors" and path.is_file():
                 word = read_profile(path).get("trigger")
         word = word.strip() if isinstance(word,str) else ""
-        pattern = rf"(?:on the {side},?\s+)?({re.escape(word)})(?:[.,:;]?\s+(.*)|[.,:;]?)"
+        pattern = rf"(?:(?:on|in) the {side},?\s+)?({re.escape(word)})(?:[.,:;]?\s+(.*)|[.,:;]?)"
         match = re.fullmatch(pattern,text.strip(),re.I|re.S) if word else None
         if not match:
-            report["prompt_routing"] = "unchanged: check "+side+" trigger"
+            marker = "["+side[0].upper()+"]"
+            reason = (f'{marker} must start with {word!r}' if word else
+                      f'Set the {side} trigger in the character panel')
+            report["prompt_routing"] = "unchanged: "+reason
             print("[Krea Regions]",report["prompt_routing"])
             return parts
         words.append(match.group(1))
-        desc = re.sub(rf"^on the {side}\b[, ]*", "", (match.group(2) or "").strip(), flags=re.I)
+        desc = re.sub(rf"^(?:on|in) the {side}\b[, ]*", "", (match.group(2) or "").strip(), flags=re.I)
         if desc:
-            descriptions.append(f"Person on the {side}: {desc}")
+            descriptions.append(f"Person in the center: {desc}" if side=="center" else f"Person on the {side}: {desc}")
     if opts.get("soloFace"):
         opts["_faceWords"] = words
         report["individual_face_prompt"] = True
@@ -187,6 +215,8 @@ def route_prompts(parts, opts, cfg, report, enhance=None):
 
 
 def processed_parts(prompt, opts, cfg, report, enhance=None):
+    if opts.get("trio"):
+        cfg={**cfg,**opts}
     parts = route_prompts(split_prompt(prompt,cfg),opts,cfg,report,enhance)
     if parts and opts["layout"]=="boxes" and opts.get("framing"):
         parts=list(parts)
@@ -196,14 +226,14 @@ def processed_parts(prompt, opts, cfg, report, enhance=None):
             parts[i+1]+=f" Positioned at the {horizontal}, {framing}."
         report["framing"]=True
     if parts and opts.get("smartRouting") in (True,"smart","ai"):
-        report["processed_prompt"] = dict(zip(("shared","left","right"),parts))
-        report["processed_prompt"]["combined"] = f"{parts[0]} [L] {parts[1]} [R] {parts[2]}"
+        report["processed_prompt"] = dict(zip(("shared",*sides(opts)),parts))
+        report["processed_prompt"]["combined"] = combined(parts)
     return parts
 
 
 def unified_edges(encoder, parts):
     ids = [encoder.tokenizer(encoder.prompt_template_encode_prefix+" ".join(parts[:i]))["input_ids"]
-           for i in (1,2,3)]
+           for i in range(1,len(parts)+1)]
     if any(ids[-1][:len(x)] != x for x in ids):
         raise ValueError("Separate the scene and character descriptions with punctuation.")
     edges = [len(x)-encoder.prompt_template_encode_start_idx for x in ids]
@@ -215,10 +245,14 @@ def unified_edges(encoder, parts):
 def fusion_hook(target, branches, edges, fusion):
     import torch.nn.functional as F
     layerwise = ".layerwise_blocks." in target
+    # The projector sees [batch, tokens, hidden, text_layers] before squeeze.
+    expected_ndim = 4 if target == "txtfusion.projector" else 3
     def project(module, inputs, output):
         x = inputs[0]
-        if x.ndim != 3 or x.shape[0 if layerwise else 1] < edges[-1]:
-            raise ValueError("Unexpected Krea 2 text shape for Unified Regional.")
+        if x.ndim != expected_ndim or x.shape[0 if layerwise else 1] < edges[-1]:
+            raise ValueError(f"Unexpected Krea 2 text shape for Unified Regional at {target}: "
+                             f"got {tuple(x.shape)}, expected {expected_ndim} dimensions "
+                             f"and at least {edges[-1]} tokens.")
         for side,(a,b,w),divisor,_face in branches:
             tokens = slice(edges[side], edges[side+1])
             # Layerwise blocks flatten batch and token dimensions.
@@ -281,6 +315,10 @@ class Routing:
         layout = self.opts["layout"]
         self.base = (box_masks(h,w,self.opts,device) if layout == "boxes"
                      else masks(h,w,layout,device,torch.bfloat16))
+        if self.opts.get("trio") and layout=="split":
+            x=(torch.arange(w,device=device)+.5)/w
+            self.base=[((1/6-(x-(i+.5)/3).abs())/.045).clamp(0,1).repeat(h).reshape(-1,1).bfloat16()
+                       for i in range(3)]
         self.mode = cfg.get("k2_mode", "adaptive")
         self.steps = steps
         self.step = 0
@@ -290,7 +328,7 @@ class Routing:
         self.weights = self.base
         self.text_side = 0
         self.individual = None
-        self.report = {"version":"0.6.0", "adaptive":False, "boost":False, "finish":False}
+        self.report = {"version":"0.7.1", "adaptive":False, "boost":False, "finish":False}
         self.split = LAYOUTS.get(layout)
 
     def configure(self, lengths, suffix=0):
@@ -573,9 +611,9 @@ def protected_callback(model,route,callback,names,stack):
     from PIL import Image
     first=max(3,route.steps//2)
     retry=max(first+1,3*route.steps//4)
-    pending={i for i,side in enumerate(("left","right"))
+    pending={i for i,side in enumerate(sides(route.opts))
              if names[i] not in (None,"","Off") and route.opts.get(side+"Face")!="skip"}
-    protected=[None,None]
+    protected=[None]*len(names)
     attempted=set()
     from models.krea2.krea2_main import _timesteps
     from einops import rearrange
@@ -609,21 +647,24 @@ def protected_callback(model,route,callback,names,stack):
                 priors=[np.asarray(Image.fromarray(m.view(route.h,route.w).float().cpu().numpy()).resize(image.size))
                         for m in route.base]
                 detected=faces(image,priors,route.opts,info,threshold)
-                if route.report.get("autoComposition") and (info["valid_face_count"] != 2 or
+                if route.report.get("autoComposition") and (info["valid_face_count"] != len(names) or
                         info["ambiguous"] or info.get("conflict") or not all(detected[i] for i in pending)):
-                    info["skipped"]="Need two uniquely assigned faces"
-                    detected=[None,None]
+                    info["skipped"]=f"Need {len(names)} uniquely assigned faces"
+                    detected=[None]*len(names)
                 boxes=protected.copy()
                 for i in pending:
-                    if detected[i] and not (protected[1-i] and duplicate(detected[i],protected[1-i])):
+                    if detected[i] and not any(other and duplicate(detected[i],other) for other in protected):
                         boxes[i]=detected[i]
                 if boxes!=protected:
                     masks=[torch.as_tensor(np.array(Image.fromarray(m).resize((route.w,route.h))),
                                            device=sample.device).reshape(-1,1).clamp(0,1)
                            for m in face_masks(boxes,*image.size)]
                     weights=[m[-route.h*route.w:] for m in route.weights]
-                    corrected=[torch.maximum(m*(1-masks[1-i]),masks[i]) for i,m in enumerate(weights)]
-                    spatial=[torch.where(m>corrected[1-i],m,0).to(weights[i]) for i,m in enumerate(corrected)]
+                    def others(values,i):
+                        rest=[v for j,v in enumerate(values) if i!=j]
+                        return rest[0] if len(rest)==1 else torch.maximum(*rest)
+                    corrected=[torch.maximum(m*(1-others(masks,i)),masks[i]) for i,m in enumerate(weights)]
+                    spatial=[torch.where(m>others(corrected,i),m,0).to(weights[i]) for i,m in enumerate(corrected)]
                     if route.lengths:
                         route.update(spatial)
                     else:
@@ -643,6 +684,13 @@ def protected_callback(model,route,callback,names,stack):
     return run
 
 
+def staging_budget(free_bytes, adapter_bytes):
+    # Keep 5 GiB for the native pipeline. Only grow if the whole stack fits.
+    room = max(0, free_bytes - 5 * 2**30)
+    cap = 768 if adapter_bytes <= min(room, 768 * 2**20) else 512
+    return min(room, cap * 2**20)
+
+
 def install():
     from models.krea2.krea2_main import model_factory
     original = model_factory.generate
@@ -654,10 +702,11 @@ def install():
         cfg = kwargs.get("custom_settings") or {}
         if self.base_model_type not in MODELS:
             return original(self, *args, **kwargs)
+        started = perf_counter()
         adapter_options = options(cfg.get("k2_layout") or "hug")
         adapters = adapter_specs(cfg, adapter_options)
         names = [entries[0]["name"] if entries else "Off"
-                 for entries in (adapters["left"], adapters["right"])]
+                 for entries in adapters.values()]
         if not any(adapters.values()):
             return original(self, *args, **kwargs)
         import inspect
@@ -682,6 +731,10 @@ def install():
         route.opts.pop("_faceWords",None)
         parts = processed_parts(p["input_prompt"],route.opts,cfg,route.report)
         unified = self.base_model_type=="krea2_turbo" and route.opts.get("method")=="unified"
+        if route.opts.get("trio"):
+            route.report["characters"]=3
+            if self.base_model_type=="krea2_turbo" and (not unified or not parts):
+                raise ValueError("Three characters require Unified Regional with three prompts or [L] [C] [R].")
         if unified:
             if not parts:
                 raise ValueError("Unified Regional needs both character prompts or [L] and [R]. Use Classic for spatial-only LoRAs.")
@@ -710,14 +763,20 @@ def install():
                     individual_finish(hooks,self.transformer,route)
             layers = {}
             root = folder()
-            for i,side in enumerate(("left","right")):
+            loading = perf_counter()
+            shared = {}
+            for i,side in enumerate(adapters):
                 count = 0
                 for spec in adapters[side]:
                     # Preserve 0.5.2 identity fusion. Extras keep their signed spatial scale.
                     divisor = spec["strength"] if spec["primary"] else 1.0
                     before = count
-                    for target,pair in load_pairs(root,spec["name"],spec["strength"],modules,
-                                                  self.transformer,self.base_model_type).items():
+                    key = (root/spec["name"]).resolve()
+                    if key not in shared:
+                        shared[key] = load_pairs(root,spec["name"],1.0,modules,
+                                                 self.transformer,self.base_model_type)
+                    for target,(a,b,scale) in shared[key].items():
+                        pair = (a,b,scale*spec["strength"])
                         if target.startswith("txtfusion.") and not parts:
                             continue
                         layers.setdefault(target, []).append((i,pair,divisor,spec["face"]))
@@ -733,14 +792,34 @@ def install():
             # Stage once if there is headroom. In particular, do not upload
             # both MLP adapters again for every chunk of the same projection.
             device = self.pipeline.runtime_device
-            size = sum((a.numel()+b.numel())*2 for pairs in layers.values()
-                       for _,(a,b,_),_,_ in pairs)
-            if size and device.type == "cuda" and size <= 512*2**20 and torch.cuda.mem_get_info(device)[0] > size+5*2**30:
-                for target, pairs in layers.items():
-                    layers[target] = [(side,(a.to(device,torch.bfloat16),b.to(device,torch.bfloat16),weight),divisor,face)
-                                      for side,(a,b,weight),divisor,face in pairs]
-                del pairs, pair
-                print(f"[Krea Regions] Staged {size/2**20:.0f} MiB once on GPU.",flush=True)
+            staging = perf_counter()
+            unique = {(id(a),id(b)):(a.numel()+b.numel())*2 for pairs in layers.values()
+                      for _,(a,b,_),_,_ in pairs}
+            size = sum(unique.values())
+            route.report["unique_adapters"] = len(shared)
+            staged = {}
+            if size and device.type=="cuda":
+                budget=staging_budget(torch.cuda.mem_get_info(device)[0],size)
+                route.report["budget_mib"]=round(budget/2**20,1)
+                used=0
+                for target in sorted(layers,key=lambda t: ("mlp" not in t,t)):
+                    if size>budget and target.startswith("txtfusion."):
+                        continue
+                    for k,(side,(a,b,weight),divisor,face) in enumerate(layers[target]):
+                        key = (id(a),id(b))
+                        if key not in staged:
+                            cost = unique[key]
+                            if cost+used>budget:
+                                continue
+                            staged[key] = a.to(device,torch.bfloat16),b.to(device,torch.bfloat16)
+                            used += cost
+                        layers[target][k]=(side,(*staged[key],weight),divisor,face)
+                route.report["staged_mib"]=round(used/2**20,1)
+                route.report["adapter_mib"]=round(size/2**20,1)
+                print(f"[Krea Regions] Staged {used/2**20:.0f} of {size/2**20:.0f} MiB on GPU.",flush=True)
+            shared.clear()
+            staged.clear()
+            setup = perf_counter()
             for target,branches in layers.items():
                 text_layer=target.startswith("txtfusion.")
                 if unified and text_layer:
@@ -761,7 +840,9 @@ def install():
                     lifetime=stack if unified and index<0 else hooks
                     lifetime.callback(delattr,module,"_routing")
                     bind(lifetime,module,method)
+            sampling = perf_counter()
             result = original(*params.args,**params.kwargs)
+            finishing = perf_counter()
             hooks.close()
             if result is None:
                 return None
@@ -778,6 +859,13 @@ def install():
                     route.report["fastPreview"]=True
             if result is None:
                 return None
+            end = perf_counter()
+            marks = (started,loading,staging,setup,sampling,finishing,end)
+            phases = ("prepare","load_adapters","stage","hooks","base_pipeline","finish")
+            route.report["seconds"] = {phase:round(b-a,3) for phase,a,b in zip(phases,marks,marks[1:])}
+            route.report["seconds"]["total"] = round(end-started,3)
+            from .composition import record_performance
+            record_performance(route.report,p["width"],p["height"],p["sampling_steps"])
             print("[Krea Regions] Summary",json.dumps({k:v for k,v in route.report.items() if k!="processed_prompt"}),flush=True)
             if callable(p.get("set_progress_status")):
                 return {"x":result,"overridden_inputs":{"k2_execution":route.report}}

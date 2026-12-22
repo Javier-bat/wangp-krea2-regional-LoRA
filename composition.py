@@ -14,6 +14,7 @@ COMPONENTS = ("tab_id", "gen_inputs", "seed", "model_choice", "prompt_enhancer_r
               "wizard_prompt_activated_var", "wizard_variables_var", "wizard_prompt", "prompt_vars")
 _results = {}
 _queued = {}
+_latest = {}
 _lock = threading.Lock()
 
 
@@ -24,8 +25,24 @@ def _expire():
             _queued.pop(key,None)
 
 
+def record_performance(report, width, height, steps):
+    values = dict(width=int(width), height=int(height), steps=int(steps),
+                  characters=report.get("characters", 2), seconds=dict(report["seconds"]))
+    for key in ("unique_adapters", "budget_mib", "staged_mib", "adapter_mib"):
+        if key in report:
+            values[key] = report[key]
+    with _lock:
+        _latest.clear()
+        _latest.update(values)
+
+
 def preview_app(app):
     from fastapi.responses import JSONResponse
+
+    @app.get("/performance")
+    def performance():
+        with _lock:
+            return JSONResponse(dict(_latest), headers={"Cache-Control": "no-store"})
 
     @app.get("/draft/{ticket}")
     def draft(ticket: str):
@@ -114,7 +131,8 @@ def queue_preview(wgp, model, wizard, variables, text, args, values):
         seed=secrets.randbelow(1000000000)
     steps=preview_steps(inputs.get("custom_settings"))
     inputs.update(state=state,model_type=model,mode="",num_inference_steps=steps,
-                  seed=seed,batch_size=1,repeat_generation=1,output_filename="")
+                  seed=seed,batch_size=1,repeat_generation=1,
+                  output_filename="PREVIEW_Krea2_{date}_{resolution}_steps{num_inference_steps}_seed{seed}")
     inputs,prompts,start,end,error=wgp["validate_settings"](state,model,False,inputs,silent=True)
     if inputs is None or not prompts:
         raise ValueError(error or "Check the generation settings.")
@@ -128,7 +146,7 @@ def queue_preview(wgp, model, wizard, variables, text, args, values):
     if not any(adapter_specs(custom,opts).values()):
         raise ValueError("Enable at least one character LoRA.")
     if not split_prompt(prompts[0],opts) and opts.get("method")=="unified":
-        raise ValueError("Fill both character prompts or use [L] and [R].")
+        raise ValueError("Fill all character prompts or use ordered markers for each position.")
     opts.update(face=0,body=0,debug=False,preview=False,autoComposition=False,k2_mode="fixed")
     ticket=secrets.token_hex(20)
     custom.update(k2_layout=json.dumps(opts),_k2_ticket=ticket)
@@ -201,9 +219,9 @@ def bind_preview(plugin,c):
                 report={}
                 parts=processed_parts(prompt,opts,{**cfg,**opts},report,enhance)
                 if not parts:
-                    raise ValueError("Fill both character prompts or use [L] and [R].")
-                shared,left,right=parts
-                rows.append(dict(status=report.get("prompt_routing","Off"),prompt=f"{shared} [L] {left} [R] {right}"))
+                    raise ValueError("Fill all character prompts or use ordered markers for each position.")
+                from .plugin import combined
+                rows.append(dict(status=report.get("prompt_routing","Off"),prompt=combined(parts)))
             if not rows:
                 raise ValueError("Enter a prompt first.")
             return json.dumps(dict(rows=rows,id=secrets.token_hex(5)))
